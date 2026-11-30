@@ -15,24 +15,24 @@
 // along with polkadot-introspector.  If not, see <http://www.gnu.org/licenses/>.
 
 use log::debug;
-use polkadot_introspector_essentials::types::SubxtHrmpChannel;
+use polkadot_introspector_essentials::types::HrmpChannel;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 /// A structure that tracks messages (UMP, HRMP, DMP etc)
 pub struct MessageQueuesTracker {
 	/// Known inbound HRMP channels, indexed by source parachain id
-	pub inbound_hrmp_channels: BTreeMap<u32, SubxtHrmpChannel>,
+	pub inbound_hrmp_channels: BTreeMap<u32, HrmpChannel>,
 	/// Known outbound HRMP channels, indexed by source parachain id
-	pub outbound_hrmp_channels: BTreeMap<u32, SubxtHrmpChannel>,
+	pub outbound_hrmp_channels: BTreeMap<u32, HrmpChannel>,
 }
 
 impl MessageQueuesTracker {
 	/// Update the content of HRMP channels
 	pub fn set_hrmp_channels(
 		&mut self,
-		inbound_channels: BTreeMap<u32, SubxtHrmpChannel>,
-		outbound_channels: BTreeMap<u32, SubxtHrmpChannel>,
+		inbound_channels: BTreeMap<u32, HrmpChannel>,
+		outbound_channels: BTreeMap<u32, HrmpChannel>,
 	) {
 		debug!("hrmp channels configured: {:?} in, {:?} out", &inbound_channels, &outbound_channels);
 		self.inbound_hrmp_channels = inbound_channels;
@@ -46,7 +46,7 @@ impl MessageQueuesTracker {
 	}
 
 	/// Returns active inbound channels
-	pub fn active_inbound_channels(&self) -> Vec<(u32, SubxtHrmpChannel)> {
+	pub fn active_inbound_channels(&self) -> Vec<(u32, HrmpChannel)> {
 		self.inbound_hrmp_channels
 			.iter()
 			.filter(|(_, queue)| queue.total_size > 0)
@@ -55,7 +55,7 @@ impl MessageQueuesTracker {
 	}
 
 	/// Returns active outbound channels
-	pub fn active_outbound_channels(&self) -> Vec<(u32, SubxtHrmpChannel)> {
+	pub fn active_outbound_channels(&self) -> Vec<(u32, HrmpChannel)> {
 		self.outbound_hrmp_channels
 			.iter()
 			.filter(|(_, queue)| queue.total_size > 0)

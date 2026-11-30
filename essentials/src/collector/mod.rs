@@ -23,7 +23,7 @@ use crate::{
 		decode::DecodedDispute,
 		executor::{RequestExecutor, RequestExecutorError},
 	},
-	chain_events::{ChainEvent, SubxtCandidateEvent, SubxtCandidateEventType, SubxtDispute, SubxtDisputeResult},
+	chain_events::{CandidateEvent, CandidateEventType, ChainEvent, Dispute, DisputeOutcome},
 	chain_subscription::ChainSubscriptionEvent,
 	storage::{RecordTime, RecordsStorageConfig, StorageEntry},
 	types::{AccountId32, ClaimQueue, DisputeStatement, H256, Header, InherentData, Timestamp, U256, blake2_256_hash},
@@ -74,7 +74,7 @@ pub struct CollectorOptions {
 	max_parachain_stall: u32,
 }
 
-/// How to subscribe to subxt blocks
+/// How to subscribe to relay chain blocks
 #[derive(strum::Display, Debug, Clone, Copy, ValueEnum, Default)]
 pub enum CollectorSubscribeMode {
 	/// Subscribe to the best chain
@@ -122,9 +122,9 @@ pub struct DisputeInfo {
 	pub initiated: u32,
 	pub initiator_indices: Vec<u32>,
 	pub session_index: u32,
-	pub dispute: SubxtDispute,
+	pub dispute: Dispute,
 	pub parachain_id: u32,
-	pub outcome: Option<SubxtDisputeResult>,
+	pub outcome: Option<DisputeOutcome>,
 	pub concluded: Option<u32>,
 }
 
@@ -303,8 +303,8 @@ impl Collector {
 								return
 							},
 							Some(event) => match self.collect_chain_events(&event).await {
-								Ok(subxt_events) =>
-									for event in subxt_events.iter() {
+								Ok(chain_events) =>
+									for event in chain_events.iter() {
 										if let Err(error) = self.process_chain_event(event).await {
 											error!("collector service could not process event: {:?}", error);
 											match error {
@@ -844,10 +844,10 @@ impl Collector {
 
 	async fn process_candidate_change(
 		&mut self,
-		change_event: &SubxtCandidateEvent,
+		change_event: &CandidateEvent,
 	) -> color_eyre::Result<(), CollectorError> {
 		match change_event.event_type {
-			SubxtCandidateEventType::Backed => {
+			CandidateEventType::Backed => {
 				// Candidate should not exist in our storage
 				if let Some(existing) = self
 					.storage_read_prefixed(
@@ -932,7 +932,7 @@ impl Collector {
 						.await?;
 				}
 			},
-			SubxtCandidateEventType::Included => {
+			CandidateEventType::Included => {
 				let maybe_known_candidate = self
 					.storage_read_prefixed(
 						CollectorPrefixType::Candidate(change_event.parachain_id),
@@ -976,7 +976,7 @@ impl Collector {
 					);
 				}
 			},
-			SubxtCandidateEventType::TimedOut => {
+			CandidateEventType::TimedOut => {
 				let maybe_known_candidate = self
 					.storage_read_prefixed(
 						CollectorPrefixType::Candidate(change_event.parachain_id),
@@ -1035,10 +1035,7 @@ impl Collector {
 		Some(candidate.into_inner().unwrap())
 	}
 
-	async fn process_dispute_initiated(
-		&mut self,
-		dispute_event: &SubxtDispute,
-	) -> color_eyre::Result<(), CollectorError> {
+	async fn process_dispute_initiated(&mut self, dispute_event: &Dispute) -> color_eyre::Result<(), CollectorError> {
 		let mut candidate = self
 			.find_candidate_by_hash(dispute_event.candidate_hash)
 			.await
@@ -1095,10 +1092,7 @@ impl Collector {
 		Ok(())
 	}
 
-	async fn extract_dispute_initiators(
-		&mut self,
-		dispute_event: &SubxtDispute,
-	) -> color_eyre::Result<(Vec<u32>, u32)> {
+	async fn extract_dispute_initiators(&mut self, dispute_event: &Dispute) -> color_eyre::Result<(Vec<u32>, u32)> {
 		let default_value = (vec![], self.state.current_session_index);
 		let entry = match self
 			.storage_read_prefixed(CollectorPrefixType::InherentData, dispute_event.relay_parent_block)
@@ -1127,8 +1121,8 @@ impl Collector {
 
 	async fn process_dispute_concluded(
 		&mut self,
-		dispute_event: &SubxtDispute,
-		dispute_outcome: &SubxtDisputeResult,
+		dispute_event: &Dispute,
+		dispute_outcome: &DisputeOutcome,
 	) -> color_eyre::Result<(), CollectorError> {
 		let mut candidate = self
 			.find_candidate_by_hash(dispute_event.candidate_hash)
@@ -1252,7 +1246,7 @@ fn get_unix_time_unwrap() -> Duration {
 /// TODO(playX18): emit the second conclusion. This needs per-candidate state across blocks, so it
 /// cannot be done here and belongs in the `Collector`.
 fn disputes_to_chain_events(hash: H256, block_number: u32, disputes: &[DecodedDispute]) -> Vec<ChainEvent> {
-	let dispute = |candidate_hash| SubxtDispute { relay_parent_block: hash, candidate_hash };
+	let dispute = |candidate_hash| Dispute { relay_parent_block: hash, candidate_hash };
 	let initiated = disputes
 		.iter()
 		.filter(|disputed| disputed.start == block_number)
@@ -1278,7 +1272,7 @@ fn disputes_to_chain_events(hash: H256, block_number: u32, disputes: &[DecodedDi
 					disputed.validator_count
 				);
 			}
-			[(valid, SubxtDisputeResult::Valid), (invalid, SubxtDisputeResult::Invalid)]
+			[(valid, DisputeOutcome::Valid), (invalid, DisputeOutcome::Invalid)]
 				.into_iter()
 				.filter(|(reached, _)| *reached)
 				.map(|(_, outcome)| ChainEvent::DisputeConcluded(dispute(disputed.candidate_hash), outcome))
@@ -1311,7 +1305,7 @@ mod tests {
 	#[derive(Debug, PartialEq, Eq)]
 	struct ConcludedDispute {
 		candidate_hash: H256,
-		outcome: SubxtDisputeResult,
+		outcome: DisputeOutcome,
 	}
 
 	fn initiated_disputes(chain_events: &[ChainEvent]) -> Vec<H256> {
@@ -1357,7 +1351,7 @@ mod tests {
 		disputes_to_chain_events(H256::from(BLOCK_HASH), BLOCK, disputes)
 	}
 
-	fn concluded(id: u8, outcome: SubxtDisputeResult) -> ConcludedDispute {
+	fn concluded(id: u8, outcome: DisputeOutcome) -> ConcludedDispute {
 		ConcludedDispute { candidate_hash: H256::from([id; 32]), outcome }
 	}
 
@@ -1387,7 +1381,7 @@ mod tests {
 			events_in_block(&[dispute(1, 90, Some(BLOCK), THRESHOLD, 1), dispute(2, 90, Some(BLOCK), 1, THRESHOLD)]);
 		assert_eq!(
 			concluded_disputes(&events),
-			vec![concluded(1, SubxtDisputeResult::Valid), concluded(2, SubxtDisputeResult::Invalid)]
+			vec![concluded(1, DisputeOutcome::Valid), concluded(2, DisputeOutcome::Invalid)]
 		);
 	}
 
@@ -1412,9 +1406,9 @@ mod tests {
 		assert_eq!(
 			concluded_disputes(&events),
 			vec![
-				concluded(1, SubxtDisputeResult::Valid),
-				concluded(1, SubxtDisputeResult::Invalid),
-				concluded(2, SubxtDisputeResult::Invalid),
+				concluded(1, DisputeOutcome::Valid),
+				concluded(1, DisputeOutcome::Invalid),
+				concluded(2, DisputeOutcome::Invalid),
 			]
 		);
 	}
@@ -1426,7 +1420,7 @@ mod tests {
 			dispute(1, 90, Some(BLOCK), BELOW, BELOW - 4),
 			dispute(2, 90, Some(BLOCK), THRESHOLD, BELOW),
 		]);
-		assert_eq!(concluded_disputes(&events), vec![concluded(2, SubxtDisputeResult::Valid)]);
+		assert_eq!(concluded_disputes(&events), vec![concluded(2, DisputeOutcome::Valid)]);
 	}
 
 	#[test]
@@ -1434,7 +1428,7 @@ mod tests {
 		let events = events_in_block(&[dispute(1, 90, Some(BLOCK), THRESHOLD, THRESHOLD)]);
 		assert_eq!(
 			concluded_disputes(&events),
-			vec![concluded(1, SubxtDisputeResult::Valid), concluded(1, SubxtDisputeResult::Invalid)]
+			vec![concluded(1, DisputeOutcome::Valid), concluded(1, DisputeOutcome::Invalid)]
 		);
 	}
 

@@ -19,11 +19,11 @@ use crate::{
 		api_client::{ApiClient, ApiClientMode, ClientError, HeaderStream, build_online_client},
 		decode::DecodedDispute,
 	},
-	chain_events::SubxtCandidateEvent,
+	chain_events::CandidateEvent,
 	constants::MAX_MSG_QUEUE_SIZE,
 	types::{
-		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, InboundOutBoundHrmpChannels, InherentData,
-		QueuedKeys, Slot, SubxtHrmpChannel, Timestamp, ValidatorIndex,
+		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, HrmpChannel, InboundOutBoundHrmpChannels,
+		InherentData, QueuedKeys, Slot, Timestamp, ValidatorIndex,
 	},
 	utils::{Retry, RetryOptions},
 };
@@ -82,9 +82,9 @@ enum Response {
 	BlockNumber(BlockNumber),
 	/// A block hash.
 	MaybeBlockHash(Option<H256>),
-	/// Candidate (backed/included/timed-out) events for a block, decoded without metadata.
-	CandidateEvents(Vec<SubxtCandidateEvent>),
-	/// Recent disputes for a block, decoded without metadata.
+	/// Candidate (backed/included/timed-out) events for a block.
+	CandidateEvents(Vec<CandidateEvent>),
+	/// Recent disputes for a block.
 	Disputes(Vec<DecodedDispute>),
 	/// `ParaInherent` data.
 	ParaInherentData(InherentData),
@@ -405,7 +405,7 @@ impl RequestExecutor {
 		&mut self,
 		url: &str,
 		hash: H256,
-	) -> color_eyre::Result<Vec<SubxtCandidateEvent>, RequestExecutorError> {
+	) -> color_eyre::Result<Vec<CandidateEvent>, RequestExecutorError> {
 		wrap_backend_call!(self, url, GetCandidateEvents, CandidateEvents, hash)
 	}
 
@@ -479,10 +479,8 @@ impl RequestExecutor {
 		url: &str,
 		hash: H256,
 		para_ids: Vec<u32>,
-	) -> color_eyre::Result<
-		Vec<(u32, BTreeMap<u32, SubxtHrmpChannel>, BTreeMap<u32, SubxtHrmpChannel>)>,
-		RequestExecutorError,
-	> {
+	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>, RequestExecutorError>
+	{
 		wrap_backend_call!(self, url, GetInboundOutBoundHrmpChannels, InboundOutBoundHrmpChannels, hash, para_ids)
 	}
 

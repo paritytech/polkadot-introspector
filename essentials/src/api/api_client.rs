@@ -24,10 +24,10 @@ use crate::{
 		decode_validator_groups, hrmp_channel_digests_key, hrmp_channels_key, hrmp_egress_channels_index_key,
 		para_session_account_keys_key, queued_keys_key, session_key_owner_key, timestamp_now_key,
 	},
-	chain_events::SubxtCandidateEvent,
+	chain_events::CandidateEvent,
 	types::{
-		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, InherentData, QueuedKeys, Slot,
-		SubxtHrmpChannel, Timestamp, ValidatorIndex, header_hash,
+		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, HrmpChannel, InherentData, QueuedKeys, Slot,
+		Timestamp, ValidatorIndex, header_hash,
 	},
 };
 use clap::ValueEnum;
@@ -189,8 +189,7 @@ impl ApiClient {
 		Ok((hash, self.header_via_rpc(hash).await?))
 	}
 
-	/// Reads a raw storage value via `state_getStorage` and decodes it with the given metadata-free
-	/// decoder.
+	/// Reads a raw storage value via `state_getStorage` and decodes it with the given decoder.
 	async fn storage_via_rpc<R>(
 		&self,
 		hash: H256,
@@ -202,10 +201,10 @@ impl ApiClient {
 			.await?
 			.map(|bytes| decode(&bytes))
 			.transpose()
-			.map_err(|e| ClientError::Other(format!("Failed to decode {read} (metadata-free): {e}")))
+			.map_err(|e| ClientError::Other(format!("Failed to decode {read}: {e}")))
 	}
 
-	/// Calls a runtime API via `state_call` and decodes the result with the given metadata-free decoder.
+	/// Calls a runtime API via `state_call` and decodes the result with the given decoder.
 	async fn state_call_decoded<R>(
 		&self,
 		hash: H256,
@@ -248,7 +247,7 @@ impl ApiClient {
 		block_hash: H256,
 		sender: u32,
 		recipient: u32,
-	) -> Result<Option<(u32, u32, SubxtHrmpChannel)>, ClientError> {
+	) -> Result<Option<(u32, u32, HrmpChannel)>, ClientError> {
 		let key = hrmp_channels_key(sender, recipient);
 		let channel = client
 			.storage_via_rpc(block_hash, &key, "HrmpChannels", decode_hrmp_channel)
@@ -314,20 +313,19 @@ impl ApiClient {
 	}
 
 	/// Reads candidate (backed/included/timed-out) events for a block through the
-	/// `ParachainHost_candidate_events` runtime call and decodes them without metadata.
-	pub async fn get_candidate_events(&self, hash: H256) -> Result<Vec<SubxtCandidateEvent>, ClientError> {
+	/// `ParachainHost_candidate_events` runtime call.
+	pub async fn get_candidate_events(&self, hash: H256) -> Result<Vec<CandidateEvent>, ClientError> {
 		self.state_call_decoded(hash, "ParachainHost_candidate_events", decode_candidate_events)
 			.await
 	}
 
-	/// Reads the recent disputes for a block through the `ParachainHost_disputes` runtime call and
-	/// decodes them without metadata.
+	/// Reads the recent disputes for a block through the `ParachainHost_disputes` runtime call.
 	pub async fn get_disputes(&self, hash: H256) -> Result<Vec<DecodedDispute>, ClientError> {
 		self.state_call_decoded(hash, "ParachainHost_disputes", decode_disputes).await
 	}
 
-	/// Reads the current Babe epoch through the `BabeApi_current_epoch` runtime call, decoded without
-	/// metadata. Primary source of the Babe randomness and authorities.
+	/// Reads the current Babe epoch through the `BabeApi_current_epoch` runtime call. Source of the
+	/// Babe randomness and authorities.
 	async fn babe_current_epoch(&self, hash: H256) -> Result<DecodedBabeEpoch, ClientError> {
 		self.state_call_decoded(hash, "BabeApi_current_epoch", decode_babe_epoch).await
 	}
@@ -401,15 +399,14 @@ impl ApiClient {
 		&self,
 		block_hash: H256,
 		para_ids: Vec<u32>,
-	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, SubxtHrmpChannel>, BTreeMap<u32, SubxtHrmpChannel>)>, ClientError>
-	{
+	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>, ClientError> {
 		let inbound_pairs = self.get_inbound_hrmp_channel_pairs(block_hash, para_ids.clone()).await?;
 		let inbound_channels_fut = inbound_pairs.iter().map(|(sender, para_id)| {
 			tokio::spawn(Self::get_hrmp_channels(self.clone(), block_hash, *sender, *para_id))
 		});
 		let inbound_channels: Vec<_> = join_requests(inbound_channels_fut).await?.into_iter().flatten().collect();
 
-		let mut inbound_by_para_id: BTreeMap<u32, BTreeMap<u32, SubxtHrmpChannel>> = BTreeMap::new();
+		let mut inbound_by_para_id: BTreeMap<u32, BTreeMap<u32, HrmpChannel>> = BTreeMap::new();
 		for (sender, para_id, channel) in inbound_channels {
 			let channels = inbound_by_para_id.entry(para_id).or_default();
 			channels.insert(sender, channel);
@@ -421,7 +418,7 @@ impl ApiClient {
 		});
 		let outbound_channels: Vec<_> = join_requests(outbound_channels_fut).await?.into_iter().flatten().collect();
 
-		let mut outbound_by_para_id: BTreeMap<u32, BTreeMap<u32, SubxtHrmpChannel>> = BTreeMap::new();
+		let mut outbound_by_para_id: BTreeMap<u32, BTreeMap<u32, HrmpChannel>> = BTreeMap::new();
 		for (para_id, recipient, channel) in outbound_channels {
 			let channels = outbound_by_para_id.entry(para_id).or_default();
 			channels.insert(recipient, channel);

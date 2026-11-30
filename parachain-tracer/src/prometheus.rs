@@ -21,7 +21,7 @@ use crate::{
 use clap::Parser;
 use color_eyre::Result;
 use mockall::automock;
-use polkadot_introspector_essentials::{chain_events::SubxtDisputeResult, constants::STANDARD_BLOCK_TIME};
+use polkadot_introspector_essentials::{chain_events::DisputeOutcome, constants::STANDARD_BLOCK_TIME};
 use prometheus_endpoint::{
 	Registry,
 	prometheus::{Gauge, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts},
@@ -268,14 +268,14 @@ impl PrometheusMetrics for Metrics {
 				.observe(dispute_outcome.resolve_time as f64);
 
 			match dispute_outcome.outcome {
-				SubxtDisputeResult::Valid =>
+				DisputeOutcome::Valid =>
 					metrics.disputes_stats.concluded_valid.with_label_values(&[&para_string]).inc(),
-				SubxtDisputeResult::Invalid => metrics
+				DisputeOutcome::Invalid => metrics
 					.disputes_stats
 					.concluded_invalid
 					.with_label_values(&[&para_string])
 					.inc(),
-				SubxtDisputeResult::TimedOut => metrics
+				DisputeOutcome::TimedOut => metrics
 					.disputes_stats
 					.concluded_timed_out
 					.with_label_values(&[&para_string])

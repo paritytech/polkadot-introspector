@@ -230,7 +230,7 @@ pub enum InvalidDisputeStatementKind {
 
 /// A wrapper over HRMP channel configuration
 #[derive(Debug, Clone, Default, Encode, Decode, PartialEq, Eq)]
-pub struct SubxtHrmpChannel {
+pub struct HrmpChannel {
 	pub max_capacity: u32,
 	pub max_total_size: u32,
 	pub max_message_size: u32,
@@ -272,7 +272,7 @@ pub enum CoreOccupied {
 	Occupied,
 }
 
-pub type InboundOutBoundHrmpChannels = Vec<(u32, BTreeMap<u32, SubxtHrmpChannel>, BTreeMap<u32, SubxtHrmpChannel>)>;
+pub type InboundOutBoundHrmpChannels = Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>;
 
 #[cfg(test)]
 mod tests {

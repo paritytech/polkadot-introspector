@@ -22,8 +22,8 @@ use polkadot_introspector_essentials::{
 	init,
 	storage::{RecordTime, RecordsStorageConfig, StorageEntry},
 	types::{
-		AvailabilityBitfield, DisputeStatement, DisputeStatementSet, H256, InherentData, InvalidDisputeStatementKind,
-		SubxtHrmpChannel, ValidDisputeStatementKind, ValidatorIndex, hash_of,
+		AvailabilityBitfield, DisputeStatement, DisputeStatementSet, H256, HrmpChannel, InherentData,
+		InvalidDisputeStatementKind, ValidDisputeStatementKind, ValidatorIndex, hash_of,
 	},
 	utils::RetryOptions,
 };
@@ -69,10 +69,10 @@ pub async fn create_storage() -> storage::RequestExecutor<H256, CollectorPrefixT
 	ApiService::new_with_prefixed_storage(RecordsStorageConfig { max_blocks: 4 }, create_executor().await).storage()
 }
 
-pub fn create_hrmp_channels() -> BTreeMap<u32, SubxtHrmpChannel> {
+pub fn create_hrmp_channels() -> BTreeMap<u32, HrmpChannel> {
 	let mut channels = BTreeMap::new();
-	channels.insert(100, SubxtHrmpChannel { total_size: 1, ..Default::default() });
-	channels.insert(200, SubxtHrmpChannel { total_size: 0, ..Default::default() });
+	channels.insert(100, HrmpChannel { total_size: 1, ..Default::default() });
+	channels.insert(200, HrmpChannel { total_size: 0, ..Default::default() });
 
 	channels
 }

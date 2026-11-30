@@ -24,7 +24,7 @@ use crate::{api::executor::RequestExecutor, constants::MAX_MSG_QUEUE_SIZE, stora
 use std::{fmt::Debug, hash::Hash};
 use tokio::sync::mpsc::{Sender, channel};
 
-// Provides access to subxt and storage APIs, more to come.
+// Provides access to the RPC and storage APIs, more to come.
 #[derive(Clone)]
 pub struct ApiService<K, P = ()> {
 	storage_tx: Sender<storage::Request<K, P>>,
@@ -120,14 +120,17 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn basic_subxt_test() {
+	async fn basic_rpc_test() {
 		let api =
 			ApiService::<H256>::new_with_storage(RecordsStorageConfig { max_blocks: 10 }, request_executor().await);
-		let mut subxt = api.executor();
+		let mut executor = api.executor();
 
-		let head = subxt.get_block_head(rpc_node_url(), None).await.unwrap().unwrap();
-		let timestamp = subxt.get_block_timestamp(rpc_node_url(), header_hash(&head)).await.unwrap();
-		let _block = subxt.get_block_number(rpc_node_url(), Some(header_hash(&head))).await.unwrap();
+		let head = executor.get_block_head(rpc_node_url(), None).await.unwrap().unwrap();
+		let timestamp = executor.get_block_timestamp(rpc_node_url(), header_hash(&head)).await.unwrap();
+		let _block = executor
+			.get_block_number(rpc_node_url(), Some(header_hash(&head)))
+			.await
+			.unwrap();
 		assert!(timestamp > 0);
 	}
 
@@ -135,9 +138,9 @@ mod tests {
 	async fn extract_parainherent_data() {
 		let api =
 			ApiService::<H256>::new_with_storage(RecordsStorageConfig { max_blocks: 1 }, request_executor().await);
-		let mut subxt = api.executor();
+		let mut executor = api.executor();
 
-		subxt
+		executor
 			.extract_parainherent_data(rpc_node_url(), None)
 			.await
 			.expect("Inherent data must be present");
@@ -147,10 +150,10 @@ mod tests {
 	async fn get_occupied_cores() {
 		let api =
 			ApiService::<H256>::new_with_storage(RecordsStorageConfig { max_blocks: 1 }, request_executor().await);
-		let mut subxt = api.executor();
+		let mut executor = api.executor();
 
-		let head = subxt.get_block_head(rpc_node_url(), None).await.unwrap().unwrap();
-		let cores = subxt.get_occupied_cores(rpc_node_url(), header_hash(&head)).await;
+		let head = executor.get_block_head(rpc_node_url(), None).await.unwrap().unwrap();
+		let cores = executor.get_occupied_cores(rpc_node_url(), header_hash(&head)).await;
 		assert!(cores.is_ok());
 	}
 
@@ -158,10 +161,10 @@ mod tests {
 	async fn get_backing_groups() {
 		let api =
 			ApiService::<H256>::new_with_storage(RecordsStorageConfig { max_blocks: 1 }, request_executor().await);
-		let mut subxt = api.executor();
+		let mut executor = api.executor();
 
-		let head = subxt.get_block_head(rpc_node_url(), None).await.unwrap().unwrap();
-		let groups = subxt.get_backing_groups(rpc_node_url(), header_hash(&head)).await;
+		let head = executor.get_block_head(rpc_node_url(), None).await.unwrap().unwrap();
+		let groups = executor.get_backing_groups(rpc_node_url(), header_hash(&head)).await;
 
 		assert!(groups.is_ok());
 	}

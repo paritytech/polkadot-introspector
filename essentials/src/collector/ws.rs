@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with polkadot-introspector.  If not, see <http://www.gnu.org/licenses/>.
 use crate::{
-	chain_events::SubxtDisputeResult,
+	chain_events::DisputeOutcome,
 	collector::{CollectorPrefixType, CollectorStorageApi, candidate_record::CandidateRecord},
 	types::{H256, Timestamp},
 };
@@ -67,7 +67,7 @@ pub struct WebSocketListener {
 pub(crate) enum WebSocketEventType {
 	Backed,
 	DisputeInitiated(H256),
-	DisputeConcluded(H256, SubxtDisputeResult),
+	DisputeConcluded(H256, DisputeOutcome),
 	Included(Duration),
 	TimedOut(Duration),
 }

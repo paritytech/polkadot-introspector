@@ -19,13 +19,13 @@
 //! Each decoder reads the leading fields we use, positionally, and ignores the rest. This tolerates
 //! fields appended in a runtime upgrade but fails loud on a field inserted-before or retyped, so a
 //! layout change never yields a silently wrong value. Decoders are free functions kept independent
-//! of the transport, so a later transport refactor deletes call sites rather than rewriting logic.
+//! of the transport.
 
 use crate::{
-	chain_events::{SubxtCandidateEvent, SubxtCandidateEventType},
+	chain_events::{CandidateEvent, CandidateEventType},
 	types::{
 		AccountId32, AvailabilityBitfield, ClaimQueue, CoreOccupied, DisputeStatement, DisputeStatementSet, H256,
-		Header, InherentData, PolkadotHash, SubxtHrmpChannel, ValidatorIndex, hash_of,
+		Header, HrmpChannel, InherentData, PolkadotHash, ValidatorIndex, hash_of,
 	},
 };
 use bitvec::{order::Lsb0, vec::BitVec};
@@ -71,7 +71,7 @@ enum RawCandidateEvent {
 /// candidate events the tools track. Codec drives the traversal (vec length, variant tags, the
 /// variable-length `HeadData`); `decode_all` fails loud on any trailing bytes or unknown variant,
 /// and the candidate hash is `blake2_256` of the re-encoded receipt, as the runtime computes it.
-pub fn decode_candidate_events(bytes: &[u8]) -> Result<Vec<SubxtCandidateEvent>> {
+pub fn decode_candidate_events(bytes: &[u8]) -> Result<Vec<CandidateEvent>> {
 	let raw = Vec::<RawCandidateEvent>::decode_all(&mut &bytes[..])
 		.map_err(|e| eyre!("candidate_events: cannot decode: {e}"))?;
 
@@ -79,13 +79,12 @@ pub fn decode_candidate_events(bytes: &[u8]) -> Result<Vec<SubxtCandidateEvent>>
 		.into_iter()
 		.map(|event| {
 			let (receipt, event_type, core_idx) = match event {
-				RawCandidateEvent::Backed(receipt, _head, core, _group) =>
-					(receipt, SubxtCandidateEventType::Backed, core),
+				RawCandidateEvent::Backed(receipt, _head, core, _group) => (receipt, CandidateEventType::Backed, core),
 				RawCandidateEvent::Included(receipt, _head, core, _group) =>
-					(receipt, SubxtCandidateEventType::Included, core),
-				RawCandidateEvent::TimedOut(receipt, _head, core) => (receipt, SubxtCandidateEventType::TimedOut, core),
+					(receipt, CandidateEventType::Included, core),
+				RawCandidateEvent::TimedOut(receipt, _head, core) => (receipt, CandidateEventType::TimedOut, core),
 			};
-			SubxtCandidateEvent {
+			CandidateEvent {
 				candidate_hash: hash_of(&receipt),
 				relay_parent: H256::from(receipt.relay_parent),
 				parachain_id: receipt.para_id,
@@ -425,12 +424,12 @@ pub fn decode_account_id(bytes: &[u8]) -> Result<AccountId32> {
 	AccountId32::decode_all(&mut &bytes[..]).map_err(|e| eyre!("account_id: cannot decode: {e}"))
 }
 
-/// Decodes an `HrmpChannel` value. `SubxtHrmpChannel` mirrors the runtime struct field-for-field
+/// Decodes an `HrmpChannel` value. `HrmpChannel` mirrors the runtime struct field-for-field
 /// (`max_capacity ++ max_total_size ++ max_message_size ++ msg_count ++ total_size ++ mqc_head ++
 /// sender_deposit ++ recipient_deposit`), so codec decodes it directly; `decode_all` fails loud on
 /// trailing bytes.
-pub fn decode_hrmp_channel(bytes: &[u8]) -> Result<SubxtHrmpChannel> {
-	SubxtHrmpChannel::decode_all(&mut &bytes[..]).map_err(|e| eyre!("hrmp_channel: cannot decode: {e}"))
+pub fn decode_hrmp_channel(bytes: &[u8]) -> Result<HrmpChannel> {
+	HrmpChannel::decode_all(&mut &bytes[..]).map_err(|e| eyre!("hrmp_channel: cannot decode: {e}"))
 }
 
 /// Wire form of a `DisputeStatementSet`: `CandidateHash ++ SessionIndex ++ Vec<(DisputeStatement,
@@ -575,12 +574,12 @@ mod tests {
 		assert_eq!(events[0].parachain_id, 1000);
 		assert_eq!(events[0].relay_parent, H256::from([0xAB; 32]));
 		assert_eq!(events[0].core_idx, 5);
-		assert_eq!(events[0].event_type, SubxtCandidateEventType::Backed);
+		assert_eq!(events[0].event_type, CandidateEventType::Backed);
 		assert_eq!(events[0].candidate_hash, blake2_256_hash(&receipt0));
 
 		assert_eq!(events[1].parachain_id, 2000);
 		assert_eq!(events[1].core_idx, 9);
-		assert_eq!(events[1].event_type, SubxtCandidateEventType::TimedOut);
+		assert_eq!(events[1].event_type, CandidateEventType::TimedOut);
 		assert_eq!(events[1].candidate_hash, blake2_256_hash(&receipt1));
 	}
 
@@ -983,7 +982,7 @@ mod tests {
 
 	#[test]
 	fn decodes_hrmp_channel() {
-		let channel = SubxtHrmpChannel {
+		let channel = HrmpChannel {
 			max_capacity: 8,
 			max_total_size: 8192,
 			max_message_size: 1024,
@@ -998,7 +997,7 @@ mod tests {
 
 	#[test]
 	fn rejects_hrmp_channel_trailing_bytes() {
-		let mut blob = SubxtHrmpChannel::default().encode();
+		let mut blob = HrmpChannel::default().encode();
 		blob.push(0xFF);
 		assert!(decode_hrmp_channel(&blob).is_err());
 	}

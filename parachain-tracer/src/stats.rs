@@ -20,7 +20,7 @@ use crate::types::{DisputesTracker, ParachainProgressUpdate};
 use color_eyre::owo_colors::OwoColorize;
 use crossterm::style::Stylize;
 use mockall::automock;
-use polkadot_introspector_essentials::{chain_events::SubxtDisputeResult, types::H256};
+use polkadot_introspector_essentials::{chain_events::DisputeOutcome, types::H256};
 use std::{
 	collections::VecDeque,
 	default::Default,
@@ -212,9 +212,9 @@ impl Stats for ParachainStats {
 		self.disputes_stats.disputed_count += 1;
 
 		match dispute_outcome.outcome {
-			SubxtDisputeResult::Valid => self.disputes_stats.concluded_valid += 1,
-			SubxtDisputeResult::Invalid => self.disputes_stats.concluded_invalid += 1,
-			SubxtDisputeResult::TimedOut => self.disputes_stats.concluded_timed_out += 1,
+			DisputeOutcome::Valid => self.disputes_stats.concluded_valid += 1,
+			DisputeOutcome::Invalid => self.disputes_stats.concluded_invalid += 1,
+			DisputeOutcome::TimedOut => self.disputes_stats.concluded_timed_out += 1,
 		}
 
 		self.disputes_stats

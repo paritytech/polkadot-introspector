@@ -50,7 +50,7 @@ use prometheus::{Metrics, ParachainTracerPrometheusOptions};
 use stats::ParachainStats;
 use std::{collections::HashMap, default::Default, ops::DerefMut, time::Duration};
 use tokio::sync::broadcast::Sender as BroadcastSender;
-use tracker::SubxtTracker;
+use tracker::ParachainTracker;
 use tracker_storage::TrackerStorage;
 
 mod message_queues_tracker;
@@ -129,14 +129,14 @@ pub(crate) struct ParachainTracer {
 
 impl ParachainTracer {
 	pub(crate) fn new(mut opts: ParachainTracerOptions, metrics: Metrics) -> color_eyre::Result<Self> {
-		// This starts the both the storage and subxt APIs.
+		// This starts both the storage and RPC APIs.
 		let node = opts.node.clone();
 		opts.mode = opts.mode.or(Some(ParachainTracerMode::Cli));
 
 		Ok(ParachainTracer { opts, node, metrics })
 	}
 
-	/// Spawn the UI and subxt tasks and return their futures.
+	/// Spawn the UI and RPC tasks and return their futures.
 	pub(crate) async fn run(
 		self,
 		shutdown_tx: &BroadcastSender<()>,
@@ -312,7 +312,7 @@ impl ParachainTracer {
 		})
 	}
 
-	// This is the main loop for our subxt subscription.
+	// This is the main loop for our chain subscription.
 	// Follows the stream of events and updates the application state.
 	fn watch_node_for_parachain(
 		self,
@@ -321,7 +321,7 @@ impl ParachainTracer {
 		para_id: u32,
 		api_service: CollectorStorageApi,
 	) -> tokio::task::JoinHandle<()> {
-		let mut tracker = SubxtTracker::new(para_id);
+		let mut tracker = ParachainTracker::new(para_id);
 		let storage = TrackerStorage::new(para_id, api_service.storage());
 
 		let metrics = self.metrics.clone();
