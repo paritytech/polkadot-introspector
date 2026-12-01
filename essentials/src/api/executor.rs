@@ -490,8 +490,7 @@ impl RequestExecutor {
 		url: &str,
 		hash: H256,
 		para_ids: Vec<u32>,
-	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>, RequestExecutorError>
-	{
+	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>, RequestExecutorError> {
 		wrap_backend_call!(self, url, GetInboundOutBoundHrmpChannels, InboundOutBoundHrmpChannels, hash, para_ids)
 	}
 
