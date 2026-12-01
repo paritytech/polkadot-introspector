@@ -10,21 +10,19 @@ Polkadot Introspector is a collection of monitoring and debugging tools for Polk
 
 The project follows a shared library pattern:
 
-- **essentials/** - Core shared functionality including API clients, blockchain subscriptions, telemetry processing, and metadata handling
+- **essentials/** - Core shared functionality including API clients, blockchain subscriptions, telemetry processing, and chain data decoding
 - **Individual tools** (block-time, parachain-tracer, kvdb, whois, jaeger) - Each is a separate binary crate depending on essentials
 - **priority-channel/** - Internal async channel implementation used across tools
 
 ### Key Components
 
-**essentials/src/api/** - Unified API client layer supporting both legacy JSON-RPC and new RPC methods, with dynamic runtime support. Key files: `executor.rs` (request execution), `storage.rs` (storage access), `dynamic.rs` (dynamic runtime metadata).
+**essentials/src/api/** - API client layer on subxt's metadata-free RPC layer (`subxt-rpcs`: `RpcClient` + `LegacyRpcMethods`), over websocket or an embedded smoldot light client (`subxt-lightclient`). No `OnlineClient`, so runtime metadata is never fetched. Key files: `api_client.rs` (RPC calls and transport), `executor.rs` (request execution), `storage.rs` (storage access), `decode.rs` (decoders).
 
 **essentials/src/collector/** - Collects chain data per block and stores it, then broadcasts updates to subscribers over a WebSocket endpoint (`collector/ws.rs`). Telemetry is separate: `telemetry_feed.rs` and `telemetry_subscription.rs`.
 
 **essentials/src/chain_*.rs** - Blockchain subscription patterns: `chain_subscription.rs` and `chain_head_subscription.rs` (live chain head), `historical_subscription.rs` (block range queries), `chain_events.rs` (decoded events).
 
-**Metadata System** - Tools rely on precompiled Polkadot metadata (`essentials/assets/polkadot_metadata.scale`) for decoding chain data. Auto-updated via CI every 12 hours.
-
-**Shadow decoding** - `--shadow-decode-without-metadata` (parachain-tracer, whois) decodes each migrated read a second time without metadata and aborts on any difference from the metadata result. See `essentials/src/api/shadow.rs` and `decode.rs`; the metadata path stays primary while the flag only observes.
+**Decoding** - Chain data is decoded without runtime metadata, by hand-written decoders in `essentials/src/api/decode.rs`. They decode strictly, so a runtime layout change fails loud and the decoder has to be updated. Avoid depending on polkadot-primitives or subxt's metadata-driven APIs (`subxt` crate, `OnlineClient`, codegen), which would tie releases to SDK and metadata bumps again.
 
 ### CLI Pattern
 
@@ -85,5 +83,4 @@ cargo run -p polkadot-kvdb -- --db /path/to/rocksdb usage
 
 - **Linux requirement** - Testing infrastructure (Zombienet) only works on Linux
 - **Network dependency** - Most tools require live RPC endpoints to Polkadot/Substrate chains
-- **Metadata updates** - `subxt metadata --format bytes --url wss://rpc.polkadot.io:443 > essentials/assets/polkadot_metadata.scale`
 - **Docker** - `scripts/ci/dockerfiles/polkadot-introspector_injected.Dockerfile`

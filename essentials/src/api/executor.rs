@@ -19,11 +19,11 @@ use crate::{
 		api_client::{ApiClient, ApiClientMode, ClientError, HeaderStream, build_online_client},
 		decode::DecodedDispute,
 	},
-	chain_events::SubxtCandidateEvent,
+	chain_events::CandidateEvent,
 	constants::MAX_MSG_QUEUE_SIZE,
 	types::{
-		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, InboundOutBoundHrmpChannels, InherentData,
-		QueuedKeys, Slot, SubxtHrmpChannel, Timestamp, ValidatorIndex,
+		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, HrmpChannel, InboundOutBoundHrmpChannels,
+		InherentData, QueuedKeys, Slot, Timestamp, ValidatorIndex,
 	},
 	utils::{Retry, RetryOptions},
 };
@@ -33,7 +33,6 @@ use polkadot_introspector_priority_channel::{
 	Receiver as PriorityReceiver, SendError as PrioritySendError, Sender as PrioritySender, channel,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use subxt::{OnlineClient, PolkadotConfig};
 use thiserror::Error;
 use tokio::sync::{
 	broadcast::Sender as BroadcastSender,
@@ -82,9 +81,9 @@ enum Response {
 	BlockNumber(BlockNumber),
 	/// A block hash.
 	MaybeBlockHash(Option<H256>),
-	/// Candidate (backed/included/timed-out) events for a block, decoded without metadata.
-	CandidateEvents(Vec<SubxtCandidateEvent>),
-	/// Recent disputes for a block, decoded without metadata.
+	/// Candidate (backed/included/timed-out) events for a block.
+	CandidateEvents(Vec<CandidateEvent>),
+	/// Recent disputes for a block.
 	Disputes(Vec<DecodedDispute>),
 	/// `ParaInherent` data.
 	ParaInherentData(InherentData),
@@ -122,11 +121,13 @@ pub enum RequestExecutorError {
 	ClientBuildFailed(String),
 	#[error("Client for url {0} not found")]
 	ClientNotFound(String),
-	#[error("subxt error: {0}")]
-	SubxtError(String),
-	#[error("subxt retriable error: {0}")]
-	SubxtRetriableError(String),
-	#[error("subxt connection timeout")]
+	#[error("client error: {0}")]
+	ClientError(String),
+	#[error("retriable client error: {0}")]
+	RetriableError(String),
+	#[error("connection lost: {0}")]
+	ConnectionLost(String),
+	#[error("client connection timeout")]
 	Timeout,
 	#[error("Send failed: {0}")]
 	PrioritySendError(#[from] PrioritySendError),
@@ -138,21 +139,49 @@ pub enum RequestExecutorError {
 
 impl From<ClientError> for RequestExecutorError {
 	fn from(err: ClientError) -> Self {
-		match err {
-			ClientError::Rpc(subxt::Error::Io(_) | subxt::Error::Rpc(_)) => Self::SubxtRetriableError(err.to_string()),
-			_ => Self::SubxtError(err.to_string()),
+		use jsonrpsee::core::ClientError as WsError;
+		use subxt_rpcs::Error as RpcError;
+
+		// A closed connection needs a reconnect; RPC errors and timeouts are retriable.
+		match &err {
+			ClientError::Rpc(e) => match e.as_ref() {
+				RpcError::DisconnectedWillReconnect(_) => Self::ConnectionLost(err.to_string()),
+				RpcError::User(_) => Self::RetriableError(err.to_string()),
+				RpcError::Client(inner) => match inner.downcast_ref::<WsError>() {
+					Some(WsError::Transport(_) | WsError::RestartNeeded(_)) => Self::ConnectionLost(err.to_string()),
+					Some(WsError::RequestTimeout) => Self::RetriableError(err.to_string()),
+					Some(_) => Self::ClientError(err.to_string()),
+					// subxt-rpcs passes smoldot errors on as plain messages. Reconnecting is not
+					// supported in light mode, so a dropped background task is fatal.
+					None if inner.to_string().contains(LIGHT_TASK_DROPPED) => Self::ClientError(format!(
+						"light client background task was dropped; reconnecting is not supported: {err}"
+					)),
+					None => Self::RetriableError(err.to_string()),
+				},
+				_ => Self::ClientError(err.to_string()),
+			},
+			ClientError::Other(_) => Self::ClientError(err.to_string()),
 		}
 	}
 }
 
+/// How subxt-rpcs reports `LightClientRpcError::BackgroundTaskDropped`.
+const LIGHT_TASK_DROPPED: &str = "background task was dropped";
+
 impl RequestExecutorError {
 	pub fn should_retry(&self) -> bool {
-		matches!(self, Self::SubxtRetriableError(_))
+		matches!(self, Self::RetriableError(_) | Self::ConnectionLost(_))
+	}
+
+	fn needs_reconnect(&self) -> bool {
+		matches!(self, Self::ConnectionLost(_))
 	}
 }
 
 struct RequestExecutorBackend {
-	client: ApiClient<OnlineClient<PolkadotConfig>>,
+	url: String,
+	mode: ApiClientMode,
+	client: ApiClient,
 	retry: RetryOptions,
 }
 
@@ -160,14 +189,22 @@ impl RequestExecutorBackend {
 	async fn build(
 		retry: RetryOptions,
 		url: String,
-		api_client_mode: ApiClientMode,
+		mode: ApiClientMode,
 	) -> color_eyre::Result<Self, RequestExecutorError> {
-		let client = build_online_client(&url, api_client_mode).await.map_err(|err| {
+		let client = build_online_client(&url, mode).await.map_err(|err| {
 			error!("[{}] RpcClient error: {:?}", url, err);
 			RequestExecutorError::ClientBuildFailed(url.clone())
 		})?;
 
-		Ok(RequestExecutorBackend { client, retry })
+		Ok(RequestExecutorBackend { url, mode, client, retry })
+	}
+
+	/// On failure the old client is kept and the next retry tries again.
+	async fn reconnect(&mut self) {
+		match build_online_client(&self.url, self.mode).await {
+			Ok(client) => self.client = client,
+			Err(err) => error!("[{}] Reconnect failed: {:?}", self.url, err),
+		}
 	}
 
 	async fn run(&mut self, from_frontend: PriorityReceiver<ExecutorMessage>) -> color_eyre::Result<()> {
@@ -201,6 +238,9 @@ impl RequestExecutorBackend {
 					}
 					if (retry.sleep().await).is_err() {
 						return Err(RequestExecutorError::Timeout)
+					}
+					if e.needs_reconnect() {
+						self.reconnect().await;
 					}
 				},
 			}
@@ -376,7 +416,7 @@ impl RequestExecutor {
 		&mut self,
 		url: &str,
 		hash: H256,
-	) -> color_eyre::Result<Vec<SubxtCandidateEvent>, RequestExecutorError> {
+	) -> color_eyre::Result<Vec<CandidateEvent>, RequestExecutorError> {
 		wrap_backend_call!(self, url, GetCandidateEvents, CandidateEvents, hash)
 	}
 
@@ -450,10 +490,7 @@ impl RequestExecutor {
 		url: &str,
 		hash: H256,
 		para_ids: Vec<u32>,
-	) -> color_eyre::Result<
-		Vec<(u32, BTreeMap<u32, SubxtHrmpChannel>, BTreeMap<u32, SubxtHrmpChannel>)>,
-		RequestExecutorError,
-	> {
+	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>, RequestExecutorError> {
 		wrap_backend_call!(self, url, GetInboundOutBoundHrmpChannels, InboundOutBoundHrmpChannels, hash, para_ids)
 	}
 
@@ -502,5 +539,35 @@ impl RequestExecutor {
 		key: [u8; 32],
 	) -> color_eyre::Result<Option<AccountId32>, RequestExecutorError> {
 		wrap_backend_call!(self, url, GetBabeKeyOwner, BabeKeyOwner, hash, key)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use jsonrpsee::{core::ClientError as RpcError, types::ErrorObject};
+	use std::sync::Arc;
+	use subxt_lightclient::LightClientRpcError;
+
+	#[test]
+	fn client_errors_are_classified() {
+		let ws = |e: RpcError| RequestExecutorError::from(ClientError::from(subxt_rpcs::Error::from(e)));
+		assert!(matches!(ws(RpcError::Transport("closed".into())), RequestExecutorError::ConnectionLost(_)));
+		assert!(matches!(
+			ws(RpcError::RestartNeeded(Arc::new(RpcError::RequestTimeout))),
+			RequestExecutorError::ConnectionLost(_)
+		));
+		assert!(matches!(ws(RpcError::RequestTimeout), RequestExecutorError::RetriableError(_)));
+		assert!(matches!(
+			ws(RpcError::Call(ErrorObject::owned(1, "boom", None::<()>))),
+			RequestExecutorError::RetriableError(_)
+		));
+		assert!(matches!(ClientError::Other("bad data".into()).into(), RequestExecutorError::ClientError(_)));
+
+		let light = |e: LightClientRpcError| RequestExecutorError::from(ClientError::from(subxt_rpcs::Error::from(e)));
+		let smoldot = light(LightClientRpcError::SmoldotError("boom".into()));
+		assert!(matches!(smoldot, RequestExecutorError::RetriableError(_)));
+		let dropped = light(LightClientRpcError::BackgroundTaskDropped);
+		assert!(matches!(dropped, RequestExecutorError::ClientError(_)) && !dropped.should_retry());
 	}
 }

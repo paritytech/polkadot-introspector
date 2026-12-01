@@ -26,15 +26,15 @@ pub enum ChainEvent {
 	/// New finalized relay chain head
 	NewFinalizedHead((H256, Header)),
 	/// Dispute for a specific candidate hash
-	DisputeInitiated(SubxtDispute),
+	DisputeInitiated(Dispute),
 	/// Conclusion for a dispute
-	DisputeConcluded(SubxtDispute, SubxtDisputeResult),
+	DisputeConcluded(Dispute, DisputeOutcome),
 	/// Backing, inclusion, time out for a parachain candidate
-	CandidateChanged(Box<SubxtCandidateEvent>),
+	CandidateChanged(Box<CandidateEvent>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum SubxtCandidateEventType {
+pub enum CandidateEventType {
 	/// Candidate has been backed
 	Backed,
 	/// Candidate has been included
@@ -45,7 +45,7 @@ pub enum SubxtCandidateEventType {
 /// A structure that helps to deal with the candidate events decoding some of
 /// the important fields there
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubxtCandidateEvent {
+pub struct CandidateEvent {
 	/// Result of candidate receipt hashing
 	pub candidate_hash: PolkadotHash,
 	/// Relay parent from the candidate descriptor
@@ -53,23 +53,23 @@ pub struct SubxtCandidateEvent {
 	/// The parachain id
 	pub parachain_id: u32,
 	/// The event type
-	pub event_type: SubxtCandidateEventType,
+	pub event_type: CandidateEventType,
 	/// Core index
 	pub core_idx: u32,
 }
 
 /// A helper structure to keep track of a dispute and it's relay parent
 #[derive(Debug, Clone, Encode, Decode)]
-pub struct SubxtDispute {
+pub struct Dispute {
 	/// Relay chain block where a dispute has taken place
 	pub relay_parent_block: PolkadotHash,
 	/// Specific candidate being disputed about
 	pub candidate_hash: PolkadotHash,
 }
 
-/// Dispute result as seen by subxt event
+/// Dispute result as seen by the dispute event
 #[derive(Debug, Clone, Copy, Serialize, Decode, Encode, PartialEq, Eq, Default)]
-pub enum SubxtDisputeResult {
+pub enum DisputeOutcome {
 	/// Dispute outcome is valid
 	#[default]
 	Valid,

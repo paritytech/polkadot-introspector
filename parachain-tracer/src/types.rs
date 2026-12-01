@@ -19,8 +19,8 @@ use color_eyre::owo_colors::OwoColorize;
 use crossterm::style::Stylize;
 use parity_scale_codec::{Decode, Encode};
 use polkadot_introspector_essentials::{
-	chain_events::SubxtDisputeResult,
-	types::{AccountId32, BlockNumber, DisputeStatementSet, H256, SubxtHrmpChannel, Timestamp},
+	chain_events::DisputeOutcome,
+	types::{AccountId32, BlockNumber, DisputeStatementSet, H256, HrmpChannel, Timestamp},
 };
 use std::{
 	collections::HashMap,
@@ -45,7 +45,7 @@ pub struct DisputesTracker {
 	/// Disputed candidate
 	pub candidate: H256,
 	/// The real outcome
-	pub outcome: SubxtDisputeResult,
+	pub outcome: DisputeOutcome,
 	/// Number of validators voted that a candidate is valid
 	pub voted_for: u32,
 	/// Number of validators voted that a candidate is invalid
@@ -63,7 +63,7 @@ pub struct DisputesTracker {
 impl DisputesTracker {
 	pub fn new(
 		dispute_info: &DisputeStatementSet,
-		outcome: SubxtDisputeResult,
+		outcome: DisputeOutcome,
 		initiated: u32,
 		initiator_indices: Vec<u32>,
 		concluded: u32,
@@ -74,7 +74,7 @@ impl DisputesTracker {
 		let (voted_for, voted_against) = extract_votes(dispute_info);
 		let initiators = extract_validator_addresses(initiators_session_info, initiator_indices);
 		let misbehaving_validators =
-			extract_misbehaving_validators(session_info, dispute_info, outcome == SubxtDisputeResult::Valid);
+			extract_misbehaving_validators(session_info, dispute_info, outcome == DisputeOutcome::Valid);
 		let resolve_time = concluded.saturating_sub(initiated);
 
 		Self {
@@ -134,7 +134,7 @@ pub enum ParachainConsensusEvent {
 	/// New session occurred
 	NewSession(u32),
 	/// HRMP messages queues for inbound and outbound transfers
-	MessageQueues(Vec<(u32, SubxtHrmpChannel)>, Vec<(u32, SubxtHrmpChannel)>),
+	MessageQueues(Vec<(u32, HrmpChannel)>, Vec<(u32, HrmpChannel)>),
 }
 
 #[derive(Clone, Default)]
@@ -283,7 +283,7 @@ impl Display for ParachainConsensusEvent {
 impl Display for DisputesTracker {
 	fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
 		match self.outcome {
-			SubxtDisputeResult::Invalid => {
+			DisputeOutcome::Invalid => {
 				writeln!(
 					f,
 					"\t\t👎 Candidate: {}, resolved invalid ({}); voted for: {}; voted against: {}",
@@ -293,7 +293,7 @@ impl Display for DisputesTracker {
 					self.voted_against
 				)?;
 			},
-			SubxtDisputeResult::Valid => {
+			DisputeOutcome::Valid => {
 				writeln!(
 					f,
 					"\t\t👍 Candidate: {}, resolved valid ({}); voted for: {}; voted against: {}",
@@ -303,7 +303,7 @@ impl Display for DisputesTracker {
 					self.voted_against
 				)?;
 			},
-			SubxtDisputeResult::TimedOut => {
+			DisputeOutcome::TimedOut => {
 				writeln!(
 					f,
 					"\t\t⁉️ Candidate: {}, dispute resolution has been timed out {}; voted for: {}; voted against: {}",

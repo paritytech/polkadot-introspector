@@ -15,9 +15,6 @@
 // along with polkadot-introspector.  If not, see <http://www.gnu.org/licenses/>.
 //
 
-// `subxt::Error` is large; this goes away together with subxt.
-#![allow(clippy::result_large_err)]
-
 use crate::{
 	api::decode::{
 		DecodedBabeEpoch, DecodedDispute, babe_current_slot_key, decode_account_id, decode_account_keys,
@@ -27,54 +24,69 @@ use crate::{
 		decode_validator_groups, hrmp_channel_digests_key, hrmp_channels_key, hrmp_egress_channels_index_key,
 		para_session_account_keys_key, queued_keys_key, session_key_owner_key, timestamp_now_key,
 	},
-	chain_events::SubxtCandidateEvent,
+	chain_events::CandidateEvent,
 	types::{
-		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, InherentData, QueuedKeys, Slot,
-		SubxtHrmpChannel, Timestamp, ValidatorIndex,
+		AccountId32, BlockNumber, ClaimQueue, CoreOccupied, H256, Header, HrmpChannel, InherentData, QueuedKeys, Slot,
+		Timestamp, ValidatorIndex, header_hash,
 	},
 };
 use clap::ValueEnum;
-use futures::StreamExt;
-use parity_scale_codec::{Decode, Encode};
-use std::collections::BTreeMap;
-use subxt::{
-	OnlineClient, PolkadotConfig,
-	backend::{
-		StreamOf,
-		legacy::{LegacyRpcMethods, rpc_methods::NumberOrHex},
-		rpc::RpcClient,
-	},
-	blocks::BlockRef,
-	client::OnlineClientT,
-	lightclient::LightClient,
-	utils::fetch_chainspec_from_rpc_node,
+use futures::{Stream, StreamExt, stream, stream::BoxStream};
+use jsonrpsee::ws_client::WsClientBuilder;
+use std::{
+	collections::BTreeMap,
+	fmt,
+	pin::Pin,
+	sync::{Arc, Mutex},
+	task::{Context, Poll},
+	time::Duration,
 };
+use subxt_lightclient::LightClient;
+use subxt_rpcs::{LegacyRpcMethods, RpcClient, RpcConfig, client::RpcSubscription, rpc_params};
 use thiserror::Error;
 
-/// A live stream of `(header, block hash)` pairs from a chain-head subscription.
-pub type HeaderStream = StreamOf<Result<(Header, H256), ClientError>>;
+/// RPC types for subxt's transport. Only the legacy RPC methods are used.
+pub enum IntrospectorConfig {}
+
+impl RpcConfig for IntrospectorConfig {
+	type Header = Header;
+	type Hash = H256;
+	type AccountId = AccountId32;
+}
+
+/// A stream of `(header, block hash)` pairs.
+pub struct HeaderStream(BoxStream<'static, Result<(Header, H256), ClientError>>);
+
+impl Stream for HeaderStream {
+	type Item = Result<(Header, H256), ClientError>;
+
+	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+		self.0.poll_next_unpin(cx)
+	}
+}
+
+impl fmt::Debug for HeaderStream {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("HeaderStream")
+	}
+}
 
 /// Error from the RPC client: transport failures, undecodable responses, or missing data.
 #[derive(Debug, Error)]
 pub enum ClientError {
 	#[error("RPC error: {0}")]
-	Rpc(#[from] subxt::Error),
+	Rpc(Box<subxt_rpcs::Error>),
 	#[error("{0}")]
 	Other(String),
 }
 
-impl From<subxt::ext::subxt_rpcs::Error> for ClientError {
-	fn from(err: subxt::ext::subxt_rpcs::Error) -> Self {
-		Self::Rpc(err.into())
+impl From<subxt_rpcs::Error> for ClientError {
+	fn from(err: subxt_rpcs::Error) -> Self {
+		Self::Rpc(Box::new(err))
 	}
 }
 
-/// Converts a transport header into the owned one through its SCALE encoding.
-fn into_header(header: impl Encode) -> Result<Header, ClientError> {
-	Header::decode(&mut &header.encode()[..]).map_err(|e| ClientError::Other(format!("Cannot decode header: {e}")))
-}
-
-/// How to subscribe to subxt blocks
+/// How to talk to the chain: a full node over websocket, or an embedded smoldot light client.
 #[derive(strum::Display, Debug, Clone, Copy, ValueEnum, Default)]
 pub enum ApiClientMode {
 	#[default]
@@ -83,24 +95,15 @@ pub enum ApiClientMode {
 }
 
 #[derive(Clone)]
-pub struct ApiClient<T>
-where
-	T: OnlineClientT<PolkadotConfig>,
-{
-	client: T,
-	legacy_rpc_methods: LegacyRpcMethods<PolkadotConfig>,
-	hasher: <PolkadotConfig as subxt::Config>::Hasher,
+pub struct ApiClient {
+	rpc: LegacyRpcMethods<IntrospectorConfig>,
 }
 
-impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
+impl ApiClient {
 	/// Fetches a header via `chain_getHeader`, returning `None` when the node has no header for the
 	/// hash (e.g. a pruned block in historical mode).
 	async fn maybe_header_via_rpc(&self, hash: H256) -> Result<Option<Header>, ClientError> {
-		self.legacy_rpc_methods
-			.chain_get_header(Some(hash))
-			.await?
-			.map(into_header)
-			.transpose()
+		Ok(self.rpc.chain_get_header(Some(hash)).await?)
 	}
 
 	/// Fetches a header via `chain_getHeader`, failing when the node has none for the hash.
@@ -114,7 +117,7 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 	async fn resolve_hash(&self, maybe_hash: Option<H256>) -> Result<H256, ClientError> {
 		match maybe_hash {
 			Some(hash) => Ok(hash),
-			None => Ok(self.legacy_rpc_methods.chain_get_finalized_head().await?),
+			None => Ok(self.rpc.chain_get_finalized_head().await?),
 		}
 	}
 
@@ -124,8 +127,7 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 		Ok((hash, self.header_via_rpc(hash).await?))
 	}
 
-	/// Reads a raw storage value via `state_getStorage` and decodes it with the given metadata-free
-	/// decoder.
+	/// Reads a raw storage value via `state_getStorage` and decodes it with the given decoder.
 	async fn storage_via_rpc<R>(
 		&self,
 		hash: H256,
@@ -133,27 +135,27 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 		read: &str,
 		decode: impl Fn(&[u8]) -> color_eyre::Result<R>,
 	) -> Result<Option<R>, ClientError> {
-		self.legacy_rpc_methods
+		self.rpc
 			.state_get_storage(key, Some(hash))
 			.await?
 			.map(|bytes| decode(&bytes))
 			.transpose()
-			.map_err(|e| ClientError::Other(format!("Failed to decode {read} (metadata-free): {e}")))
+			.map_err(|e| ClientError::Other(format!("Failed to decode {read}: {e}")))
 	}
 
-	/// Calls a runtime API via `state_call` and decodes the result with the given metadata-free decoder.
+	/// Calls a runtime API via `state_call` and decodes the result with the given decoder.
 	async fn state_call_decoded<R>(
 		&self,
 		hash: H256,
 		method: &str,
 		decode: impl Fn(&[u8]) -> color_eyre::Result<R>,
 	) -> Result<R, ClientError> {
-		let bytes = self.legacy_rpc_methods.state_call(method, None, Some(hash)).await?;
+		let bytes = self.rpc.state_call(method, None, Some(hash)).await?;
 		decode(&bytes).map_err(|e| ClientError::Other(format!("Failed to decode {method}: {e}")))
 	}
 
 	async fn get_hrmp_egress_channels_index(
-		client: ApiClient<T>,
+		client: ApiClient,
 		block_hash: H256,
 		para_id: u32,
 	) -> Result<Vec<u32>, ClientError> {
@@ -165,7 +167,7 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 	}
 
 	async fn get_hrmp_channel_digests(
-		client: ApiClient<T>,
+		client: ApiClient,
 		block_hash: H256,
 		para_id: u32,
 	) -> Result<Vec<(u32, Vec<u32>)>, ClientError> {
@@ -177,11 +179,11 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 	}
 
 	async fn get_hrmp_channels(
-		client: ApiClient<T>,
+		client: ApiClient,
 		block_hash: H256,
 		sender: u32,
 		recipient: u32,
-	) -> Result<Option<(u32, u32, SubxtHrmpChannel)>, ClientError> {
+	) -> Result<Option<(u32, u32, HrmpChannel)>, ClientError> {
 		let key = hrmp_channels_key(sender, recipient);
 		let channel = client
 			.storage_via_rpc(block_hash, &key, "HrmpChannels", decode_hrmp_channel)
@@ -229,7 +231,7 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 	}
 }
 
-impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
+impl ApiClient {
 	pub async fn get_head(&self, maybe_hash: Option<H256>) -> Result<Option<Header>, ClientError> {
 		match maybe_hash {
 			Some(hash) => self.maybe_header_via_rpc(hash).await,
@@ -247,20 +249,19 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 	}
 
 	/// Reads candidate (backed/included/timed-out) events for a block through the
-	/// `ParachainHost_candidate_events` runtime call and decodes them without metadata.
-	pub async fn get_candidate_events(&self, hash: H256) -> Result<Vec<SubxtCandidateEvent>, ClientError> {
+	/// `ParachainHost_candidate_events` runtime call.
+	pub async fn get_candidate_events(&self, hash: H256) -> Result<Vec<CandidateEvent>, ClientError> {
 		self.state_call_decoded(hash, "ParachainHost_candidate_events", decode_candidate_events)
 			.await
 	}
 
-	/// Reads the recent disputes for a block through the `ParachainHost_disputes` runtime call and
-	/// decodes them without metadata.
+	/// Reads the recent disputes for a block through the `ParachainHost_disputes` runtime call.
 	pub async fn get_disputes(&self, hash: H256) -> Result<Vec<DecodedDispute>, ClientError> {
 		self.state_call_decoded(hash, "ParachainHost_disputes", decode_disputes).await
 	}
 
-	/// Reads the current Babe epoch through the `BabeApi_current_epoch` runtime call, decoded without
-	/// metadata. Primary source of the Babe randomness and authorities.
+	/// Reads the current Babe epoch through the `BabeApi_current_epoch` runtime call. Source of the
+	/// Babe randomness and authorities.
 	async fn babe_current_epoch(&self, hash: H256) -> Result<DecodedBabeEpoch, ClientError> {
 		self.state_call_decoded(hash, "BabeApi_current_epoch", decode_babe_epoch).await
 	}
@@ -334,15 +335,14 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 		&self,
 		block_hash: H256,
 		para_ids: Vec<u32>,
-	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, SubxtHrmpChannel>, BTreeMap<u32, SubxtHrmpChannel>)>, ClientError>
-	{
+	) -> color_eyre::Result<Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>, ClientError> {
 		let inbound_pairs = self.get_inbound_hrmp_channel_pairs(block_hash, para_ids.clone()).await?;
 		let inbound_channels_fut = inbound_pairs.iter().map(|(sender, para_id)| {
 			tokio::spawn(Self::get_hrmp_channels(self.clone(), block_hash, *sender, *para_id))
 		});
 		let inbound_channels: Vec<_> = join_requests(inbound_channels_fut).await?.into_iter().flatten().collect();
 
-		let mut inbound_by_para_id: BTreeMap<u32, BTreeMap<u32, SubxtHrmpChannel>> = BTreeMap::new();
+		let mut inbound_by_para_id: BTreeMap<u32, BTreeMap<u32, HrmpChannel>> = BTreeMap::new();
 		for (sender, para_id, channel) in inbound_channels {
 			let channels = inbound_by_para_id.entry(para_id).or_default();
 			channels.insert(sender, channel);
@@ -354,7 +354,7 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 		});
 		let outbound_channels: Vec<_> = join_requests(outbound_channels_fut).await?.into_iter().flatten().collect();
 
-		let mut outbound_by_para_id: BTreeMap<u32, BTreeMap<u32, SubxtHrmpChannel>> = BTreeMap::new();
+		let mut outbound_by_para_id: BTreeMap<u32, BTreeMap<u32, HrmpChannel>> = BTreeMap::new();
 		for (para_id, recipient, channel) in outbound_channels {
 			let channels = outbound_by_para_id.entry(para_id).or_default();
 			channels.insert(recipient, channel);
@@ -374,12 +374,12 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 
 	pub async fn extract_parainherent(&self, maybe_hash: Option<H256>) -> Result<InherentData, ClientError> {
 		let hash = self.resolve_hash(maybe_hash).await?;
-		let details = self
-			.legacy_rpc_methods
+		let block = self
+			.rpc
 			.chain_get_block(Some(hash))
 			.await?
 			.ok_or_else(|| ClientError::Other(format!("block {hash:?} not found via chain_getBlock")))?;
-		let para_inherent = details
+		let para_inherent = block
 			.block
 			.extrinsics
 			.get(1)
@@ -393,60 +393,107 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 		&self,
 		maybe_block_number: Option<BlockNumber>,
 	) -> Result<Option<H256>, ClientError> {
-		let maybe_block_number = maybe_block_number.map(|v| NumberOrHex::Number(v.into()));
-		Ok(self.legacy_rpc_methods.chain_get_block_hash(maybe_block_number).await?)
+		Ok(self.rpc.chain_get_block_hash(maybe_block_number.map(Into::into)).await?)
 	}
 
 	pub async fn legacy_get_chain_name(&self) -> Result<String, ClientError> {
-		Ok(self.legacy_rpc_methods.system_chain().await?)
+		Ok(self.rpc.system_chain().await?)
 	}
 
 	pub async fn stream_best_block_headers(&self) -> Result<HeaderStream, ClientError> {
-		Ok(Self::header_stream(self.client.backend().stream_best_block_headers(self.hasher).await?))
+		Ok(Self::header_stream(self.rpc.chain_subscribe_new_heads().await?))
 	}
 
+	/// Finalized headers, with blocks skipped by finality jumps filled in.
 	pub async fn stream_finalized_block_headers(&self) -> Result<HeaderStream, ClientError> {
-		Ok(Self::header_stream(self.client.backend().stream_finalized_block_headers(self.hasher).await?))
+		let headers = Self::header_stream(self.rpc.chain_subscribe_finalized_heads().await?);
+		let client = self.clone();
+		let last_number = Arc::new(Mutex::new(None::<BlockNumber>));
+		Ok(HeaderStream(
+			headers
+				.then(move |item| {
+					let client = client.clone();
+					let last_number = last_number.clone();
+					async move {
+						let Ok((header, _)) = &item else { return vec![item] };
+						let from = last_number.lock().unwrap().map_or(header.number, |n| n + 1);
+						// Walk back via `parent_hash`; on failure the next header retries the gap.
+						let mut gap = Vec::new();
+						let (mut hash, mut number) = (header.parent_hash, header.number);
+						while number > from {
+							number -= 1;
+							match client.header_via_rpc(hash).await {
+								Ok(parent) => {
+									gap.push(Ok((parent.clone(), hash)));
+									hash = parent.parent_hash;
+								},
+								Err(e) => return vec![Err(e)],
+							}
+						}
+						let mut items: Vec<_> = gap.into_iter().rev().collect();
+						*last_number.lock().unwrap() = Some(header.number);
+						items.push(item);
+						items
+					}
+				})
+				.flat_map(stream::iter)
+				.boxed(),
+		))
 	}
 
-	fn header_stream<H: Encode + 'static>(stream: StreamOf<Result<(H, BlockRef<H256>), subxt::Error>>) -> HeaderStream {
-		StreamOf::new(Box::pin(stream.map(|item| {
-			let (header, block_ref) = item?;
-			Ok((into_header(header)?, block_ref.hash()))
-		})))
+	/// Pairs each header with its hash, computed locally from the header encoding.
+	fn header_stream(subscription: RpcSubscription<Header>) -> HeaderStream {
+		HeaderStream(
+			subscription
+				.map(|item| {
+					let header = item?;
+					let hash = header_hash(&header);
+					Ok((header, hash))
+				})
+				.boxed(),
+		)
 	}
 }
 
-pub async fn build_online_client(
-	url: &str,
-	mode: ApiClientMode,
-) -> Result<ApiClient<OnlineClient<PolkadotConfig>>, String> {
-	let (client, rpc_client) = match mode {
-		ApiClientMode::RPC => {
-			let rpc_client = RpcClient::from_url(url)
-				.await
-				.map_err(|e| format!("Cannot construct RPC client: {e}"))?;
-			let client = OnlineClient::from_rpc_client(rpc_client.clone())
-				.await
-				.map_err(|e| format!("Cannot construct OnlineClient from rpc client: {e}"))?;
-			(client, rpc_client)
-		},
+/// How long to wait for each finalized head before starting the light client.
+const LIGHT_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Builds a client for `url`. In light mode the chain spec is fetched from the node at `url`
+/// and the chain is then followed by an embedded smoldot instead.
+pub async fn build_online_client(url: &str, mode: ApiClientMode) -> Result<ApiClient, String> {
+	let ws = WsClientBuilder::default()
+		.max_buffer_capacity_per_subscription(4096)
+		.build(url)
+		.await
+		.map_err(|e| format!("Cannot construct RPC client: {e}"))?;
+	let ws = RpcClient::new(ws);
+	let rpc = match mode {
+		ApiClientMode::RPC => ws,
 		ApiClientMode::Light => {
-			let chainspec = fetch_chainspec_from_rpc_node(url)
+			let chainspec: Box<serde_json::value::RawValue> = ws
+				.request("sync_state_genSyncSpec", rpc_params![true])
 				.await
 				.map_err(|e| format!("Cannot fetch chainspec: {e}"))?;
-			let (_client, rpc_client) =
-				LightClient::relay_chain(chainspec.get()).map_err(|e| format!("Cannot construct LightClient: {e}"))?;
-			let client = OnlineClient::from_rpc_client(rpc_client.clone())
+			// Skip two finalized heads so smoldot doesn't start from the chain spec's block.
+			// Keep `ws` alive until bootstrap ends: dropping the last handle closes the connection.
+			let mut heads = LegacyRpcMethods::<IntrospectorConfig>::new(ws.clone())
+				.chain_subscribe_finalized_heads()
 				.await
-				.map_err(|e| format!("Cannot construct OnlineClient from rpc client: {e}"))?;
-			(client, rpc_client.into())
+				.map_err(|e| format!("Cannot subscribe to finalized heads: {e}"))?;
+			for _ in 0..2 {
+				match tokio::time::timeout(LIGHT_BOOTSTRAP_TIMEOUT, heads.next()).await {
+					Ok(Some(Ok(_))) => {},
+					Ok(Some(Err(e))) => return Err(format!("Finalized heads subscription failed: {e}")),
+					Ok(None) => return Err("Finalized heads subscription closed during light client bootstrap".into()),
+					Err(_) => return Err("Timed out waiting for finalized heads during light client bootstrap".into()),
+				}
+			}
+			let (_client, rpc) =
+				LightClient::relay_chain(chainspec.get()).map_err(|e| format!("Cannot construct LightClient: {e}"))?;
+			RpcClient::new(rpc)
 		},
 	};
-	let legacy_rpc_methods = LegacyRpcMethods::<PolkadotConfig>::new(rpc_client);
-	let hasher = client.hasher();
-
-	Ok(ApiClient { client, legacy_rpc_methods, hasher })
+	Ok(ApiClient { rpc: LegacyRpcMethods::new(rpc) })
 }
 
 async fn join_requests<I, T>(fut: I) -> Result<Vec<T>, ClientError>

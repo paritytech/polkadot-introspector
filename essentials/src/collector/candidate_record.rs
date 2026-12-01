@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU General Public License
 // along with polkadot-introspector.  If not, see <http://www.gnu.org/licenses/>.
 
-use crate::{chain_events::SubxtDisputeResult, types::H256};
+use crate::{chain_events::DisputeOutcome, types::H256};
 use parity_scale_codec::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -42,7 +42,7 @@ pub struct CandidateInclusionRecord<T: Encode + Decode + Clone> {
 #[derive(Debug, Clone, Serialize, Decode, Encode)]
 pub struct DisputeResult {
 	/// The current outcome
-	pub outcome: SubxtDisputeResult,
+	pub outcome: DisputeOutcome,
 	/// Relay block number of a conclusion
 	pub concluded_block: u32,
 }

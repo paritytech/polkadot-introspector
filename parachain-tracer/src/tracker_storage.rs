@@ -18,7 +18,7 @@ use polkadot_introspector_essentials::{
 	api::storage::RequestExecutor,
 	collector::{CollectorPrefixType, DisputeInfo, candidate_record::CandidateRecord},
 	types::{
-		AccountId32, ClaimQueue, CoreOccupied, H256, InherentData, SubxtHrmpChannel, Timestamp, ValidatorIndex,
+		AccountId32, ClaimQueue, CoreOccupied, H256, HrmpChannel, InherentData, Timestamp, ValidatorIndex,
 		blake2_256_hash,
 	},
 };
@@ -112,7 +112,7 @@ impl TrackerStorage {
 	pub async fn inbound_outbound_hrmp_channels(
 		&self,
 		block_hash: H256,
-	) -> Option<(BTreeMap<u32, SubxtHrmpChannel>, BTreeMap<u32, SubxtHrmpChannel>)> {
+	) -> Option<(BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)> {
 		self.storage
 			.storage_read_prefixed(CollectorPrefixType::InboundOutboundHrmpChannels(self.para_id), block_hash)
 			.await
@@ -127,7 +127,7 @@ mod tests {
 	use super::*;
 	use polkadot_introspector_essentials::{
 		api::ApiService,
-		chain_events::SubxtDispute,
+		chain_events::Dispute,
 		collector::CollectorStorageApi,
 		storage::{RecordTime, RecordsStorageConfig, StorageEntry},
 	};
@@ -218,7 +218,7 @@ mod tests {
 						initiated: 1000,
 						initiator_indices: vec![42],
 						session_index: 1000,
-						dispute: SubxtDispute { relay_parent_block: H256::random(), candidate_hash: hash },
+						dispute: Dispute { relay_parent_block: H256::random(), candidate_hash: hash },
 						parachain_id: 100,
 						outcome: None,
 						concluded: None,

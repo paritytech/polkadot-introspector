@@ -16,7 +16,7 @@
 //
 
 use bitvec::{order::Lsb0, vec::BitVec};
-use parity_scale_codec::{Decode, Encode};
+use parity_scale_codec::{Decode, DecodeAll, Encode};
 pub use primitive_types::{H256, U256};
 use std::{collections::BTreeMap, fmt};
 
@@ -73,6 +73,12 @@ impl fmt::Display for AccountId32 {
 	}
 }
 
+impl serde::Serialize for AccountId32 {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_str(self)
+	}
+}
+
 impl std::str::FromStr for AccountId32 {
 	type Err = String;
 
@@ -122,6 +128,56 @@ pub enum DigestItem {
 	Other(Vec<u8>),
 	#[codec(index = 8)]
 	RuntimeEnvironmentUpdated,
+}
+
+impl<'de> serde::Deserialize<'de> for Header {
+	/// Parses a JSON-RPC header.
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		use serde::de::Error;
+
+		#[derive(serde_derive::Deserialize)]
+		#[serde(rename_all = "camelCase")]
+		struct RawHeader {
+			parent_hash: H256,
+			number: RawNumber,
+			state_root: H256,
+			extrinsics_root: H256,
+			digest: RawDigest,
+		}
+		/// Hex string or integer.
+		#[derive(serde_derive::Deserialize)]
+		#[serde(untagged)]
+		enum RawNumber {
+			Hex(String),
+			Int(u32),
+		}
+		#[derive(serde_derive::Deserialize)]
+		struct RawDigest {
+			logs: Vec<String>,
+		}
+
+		let raw = RawHeader::deserialize(deserializer)?;
+		let number = match raw.number {
+			RawNumber::Hex(hex) => u32::from_str_radix(hex.trim_start_matches("0x"), 16).map_err(Error::custom)?,
+			RawNumber::Int(number) => number,
+		};
+		let logs = raw
+			.digest
+			.logs
+			.iter()
+			.map(|log| {
+				let bytes = hex::decode(log.trim_start_matches("0x")).map_err(Error::custom)?;
+				DigestItem::decode_all(&mut &bytes[..]).map_err(Error::custom)
+			})
+			.collect::<Result<_, _>>()?;
+		Ok(Header {
+			parent_hash: raw.parent_hash,
+			number,
+			state_root: raw.state_root,
+			extrinsics_root: raw.extrinsics_root,
+			digest: Digest { logs },
+		})
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode)]
@@ -180,7 +236,7 @@ pub enum InvalidDisputeStatementKind {
 
 /// A wrapper over HRMP channel configuration
 #[derive(Debug, Clone, Default, Encode, Decode, PartialEq, Eq)]
-pub struct SubxtHrmpChannel {
+pub struct HrmpChannel {
 	pub max_capacity: u32,
 	pub max_total_size: u32,
 	pub max_message_size: u32,
@@ -222,7 +278,7 @@ pub enum CoreOccupied {
 	Occupied,
 }
 
-pub type InboundOutBoundHrmpChannels = Vec<(u32, BTreeMap<u32, SubxtHrmpChannel>, BTreeMap<u32, SubxtHrmpChannel>)>;
+pub type InboundOutBoundHrmpChannels = Vec<(u32, BTreeMap<u32, HrmpChannel>, BTreeMap<u32, HrmpChannel>)>;
 
 #[cfg(test)]
 mod tests {

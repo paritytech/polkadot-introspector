@@ -130,7 +130,7 @@ pub enum WhoisError {
 	#[error("Validator with given index not found")]
 	NoValidator,
 	#[error("Can't connect to relay chain")]
-	SubxtError(RequestExecutorError),
+	RpcError(RequestExecutorError),
 	#[error("Could not fetch para session account keys")]
 	NoParaSessionAccountKeys,
 	#[error("Could not fetch session queued keys")]
@@ -190,13 +190,13 @@ impl Whois {
 			.await
 		{
 			Ok(Some(validators)) => validators,
-			Err(e) => return Err(WhoisError::SubxtError(e)),
+			Err(e) => return Err(WhoisError::RpcError(e)),
 			_ => return Err(WhoisError::NoParaSessionAccountKeys),
 		};
 
 		let session_queued_keys = match executor.get_session_queued_keys(&self.opts.ws, self.opts.at_block).await {
 			Ok(Some(queued_keys)) => queued_keys,
-			Err(e) => return Err(WhoisError::SubxtError(e)),
+			Err(e) => return Err(WhoisError::RpcError(e)),
 			_ => return Err(WhoisError::NoSessionQueuedKeys),
 		};
 
