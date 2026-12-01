@@ -33,7 +33,6 @@ use polkadot_introspector_priority_channel::{
 	Receiver as PriorityReceiver, SendError as PrioritySendError, Sender as PrioritySender, channel,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
-use subxt_lightclient::LightClientRpcError;
 use thiserror::Error;
 use tokio::sync::{
 	broadcast::Sender as BroadcastSender,
@@ -140,22 +139,34 @@ pub enum RequestExecutorError {
 
 impl From<ClientError> for RequestExecutorError {
 	fn from(err: ClientError) -> Self {
+		use jsonrpsee::core::ClientError as WsError;
+		use subxt_rpcs::Error as RpcError;
+
 		// A closed connection needs a reconnect; RPC errors and timeouts are retriable.
 		match &err {
-			ClientError::Rpc(
-				jsonrpsee::core::ClientError::Transport(_) | jsonrpsee::core::ClientError::RestartNeeded(_),
-			) => Self::ConnectionLost(err.to_string()),
-			ClientError::Rpc(jsonrpsee::core::ClientError::RequestTimeout | jsonrpsee::core::ClientError::Call(_)) =>
-				Self::RetriableError(err.to_string()),
-			// Reconnecting is not supported in light mode, so a dropped background task is fatal.
-			ClientError::Light(LightClientRpcError::JsonRpcError(_) | LightClientRpcError::SmoldotError(_)) =>
-				Self::RetriableError(err.to_string()),
-			ClientError::Light(LightClientRpcError::BackgroundTaskDropped) =>
-				Self::ClientError("light client background task was dropped; reconnecting is not supported".into()),
-			_ => Self::ClientError(err.to_string()),
+			ClientError::Rpc(e) => match e.as_ref() {
+				RpcError::DisconnectedWillReconnect(_) => Self::ConnectionLost(err.to_string()),
+				RpcError::User(_) => Self::RetriableError(err.to_string()),
+				RpcError::Client(inner) => match inner.downcast_ref::<WsError>() {
+					Some(WsError::Transport(_) | WsError::RestartNeeded(_)) => Self::ConnectionLost(err.to_string()),
+					Some(WsError::RequestTimeout) => Self::RetriableError(err.to_string()),
+					Some(_) => Self::ClientError(err.to_string()),
+					// subxt-rpcs passes smoldot errors on as plain messages. Reconnecting is not
+					// supported in light mode, so a dropped background task is fatal.
+					None if inner.to_string().contains(LIGHT_TASK_DROPPED) => Self::ClientError(format!(
+						"light client background task was dropped; reconnecting is not supported: {err}"
+					)),
+					None => Self::RetriableError(err.to_string()),
+				},
+				_ => Self::ClientError(err.to_string()),
+			},
+			ClientError::Other(_) => Self::ClientError(err.to_string()),
 		}
 	}
 }
+
+/// How subxt-rpcs reports `LightClientRpcError::BackgroundTaskDropped`.
+const LIGHT_TASK_DROPPED: &str = "background task was dropped";
 
 impl RequestExecutorError {
 	pub fn should_retry(&self) -> bool {
@@ -537,10 +548,11 @@ mod tests {
 	use super::*;
 	use jsonrpsee::{core::ClientError as RpcError, types::ErrorObject};
 	use std::sync::Arc;
+	use subxt_lightclient::LightClientRpcError;
 
 	#[test]
 	fn client_errors_are_classified() {
-		let ws = |e: RpcError| RequestExecutorError::from(ClientError::Rpc(e));
+		let ws = |e: RpcError| RequestExecutorError::from(ClientError::from(subxt_rpcs::Error::from(e)));
 		assert!(matches!(ws(RpcError::Transport("closed".into())), RequestExecutorError::ConnectionLost(_)));
 		assert!(matches!(
 			ws(RpcError::RestartNeeded(Arc::new(RpcError::RequestTimeout))),
@@ -553,7 +565,7 @@ mod tests {
 		));
 		assert!(matches!(ClientError::Other("bad data".into()).into(), RequestExecutorError::ClientError(_)));
 
-		let light = |e: LightClientRpcError| RequestExecutorError::from(ClientError::Light(e));
+		let light = |e: LightClientRpcError| RequestExecutorError::from(ClientError::from(subxt_rpcs::Error::from(e)));
 		let smoldot = light(LightClientRpcError::SmoldotError("boom".into()));
 		assert!(matches!(smoldot, RequestExecutorError::RetriableError(_)));
 		let dropped = light(LightClientRpcError::BackgroundTaskDropped);

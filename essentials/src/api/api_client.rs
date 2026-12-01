@@ -32,16 +32,7 @@ use crate::{
 };
 use clap::ValueEnum;
 use futures::{Stream, StreamExt, stream, stream::BoxStream};
-use jsonrpsee::{
-	core::{
-		client::{ClientT, SubscriptionClientT},
-		params::ArrayParams,
-		traits::ToRpcParams,
-	},
-	rpc_params,
-	ws_client::{WsClient, WsClientBuilder},
-};
-use serde::de::DeserializeOwned;
+use jsonrpsee::ws_client::WsClientBuilder;
 use std::{
 	collections::BTreeMap,
 	fmt,
@@ -50,8 +41,18 @@ use std::{
 	task::{Context, Poll},
 	time::Duration,
 };
-use subxt_lightclient::{LightClient, LightClientRpc, LightClientRpcError};
+use subxt_lightclient::LightClient;
+use subxt_rpcs::{LegacyRpcMethods, RpcClient, RpcConfig, client::RpcSubscription, rpc_params};
 use thiserror::Error;
+
+/// RPC types for subxt's transport. Only the legacy RPC methods are used.
+pub enum IntrospectorConfig {}
+
+impl RpcConfig for IntrospectorConfig {
+	type Header = Header;
+	type Hash = H256;
+	type AccountId = AccountId32;
+}
 
 /// A stream of `(header, block hash)` pairs.
 pub struct HeaderStream(BoxStream<'static, Result<(Header, H256), ClientError>>);
@@ -74,22 +75,15 @@ impl fmt::Debug for HeaderStream {
 #[derive(Debug, Error)]
 pub enum ClientError {
 	#[error("RPC error: {0}")]
-	Rpc(#[from] jsonrpsee::core::ClientError),
-	#[error("Light client error: {0}")]
-	Light(#[from] LightClientRpcError),
+	Rpc(Box<subxt_rpcs::Error>),
 	#[error("{0}")]
 	Other(String),
 }
 
-/// The `chain_getBlock` response.
-#[derive(serde_derive::Deserialize)]
-struct SignedBlock {
-	block: BlockBody,
-}
-
-#[derive(serde_derive::Deserialize)]
-struct BlockBody {
-	extrinsics: Vec<String>,
+impl From<subxt_rpcs::Error> for ClientError {
+	fn from(err: subxt_rpcs::Error) -> Self {
+		Self::Rpc(Box::new(err))
+	}
 }
 
 /// How to talk to the chain: a full node over websocket, or an embedded smoldot light client.
@@ -101,71 +95,15 @@ pub enum ApiClientMode {
 }
 
 #[derive(Clone)]
-enum Transport {
-	Ws(Arc<WsClient>),
-	Light(LightClientRpc),
-}
-
-impl Transport {
-	async fn request<T: DeserializeOwned>(&self, method: &str, params: ArrayParams) -> Result<T, ClientError> {
-		match self {
-			Self::Ws(client) => Ok(client.request(method, params).await?),
-			Self::Light(client) => {
-				let params = params.to_rpc_params().map_err(|e| ClientError::Other(e.to_string()))?;
-				let raw = client.request(method.to_string(), params).await?;
-				serde_json::from_str(raw.get())
-					.map_err(|e| ClientError::Other(format!("invalid {method} response: {e}")))
-			},
-		}
-	}
-
-	async fn subscribe<T: DeserializeOwned + Send + 'static>(
-		&self,
-		method: &str,
-		unsubscribe: &str,
-		params: ArrayParams,
-	) -> Result<BoxStream<'static, Result<T, ClientError>>, ClientError> {
-		match self {
-			Self::Ws(client) => {
-				let subscription = client.subscribe(method, params, unsubscribe).await?;
-				Ok(subscription
-					.map(|item| item.map_err(|e| jsonrpsee::core::ClientError::ParseError(e).into()))
-					.boxed())
-			},
-			Self::Light(client) => {
-				let params = params.to_rpc_params().map_err(|e| ClientError::Other(e.to_string()))?;
-				let subscription = client.subscribe(method.to_string(), params, unsubscribe.to_string()).await?;
-				Ok(subscription
-					.map(|item| {
-						let raw = item.map_err(|e| ClientError::Light(LightClientRpcError::JsonRpcError(e)))?;
-						serde_json::from_str(raw.get()).map_err(|e| ClientError::Other(e.to_string()))
-					})
-					.boxed())
-			},
-		}
-	}
-}
-
-#[derive(Clone)]
 pub struct ApiClient {
-	client: Transport,
+	rpc: LegacyRpcMethods<IntrospectorConfig>,
 }
 
 impl ApiClient {
-	/// Requests an optional hex-encoded result.
-	async fn request_hex(&self, method: &str, params: ArrayParams) -> Result<Option<Vec<u8>>, ClientError> {
-		let hex: Option<String> = self.client.request(method, params).await?;
-		hex.map(|raw| {
-			hex::decode(raw.trim_start_matches("0x"))
-				.map_err(|e| ClientError::Other(format!("invalid hex from {method}: {e}")))
-		})
-		.transpose()
-	}
-
 	/// Fetches a header via `chain_getHeader`, returning `None` when the node has no header for the
 	/// hash (e.g. a pruned block in historical mode).
 	async fn maybe_header_via_rpc(&self, hash: H256) -> Result<Option<Header>, ClientError> {
-		self.client.request("chain_getHeader", rpc_params![hash]).await
+		Ok(self.rpc.chain_get_header(Some(hash)).await?)
 	}
 
 	/// Fetches a header via `chain_getHeader`, failing when the node has none for the hash.
@@ -179,7 +117,7 @@ impl ApiClient {
 	async fn resolve_hash(&self, maybe_hash: Option<H256>) -> Result<H256, ClientError> {
 		match maybe_hash {
 			Some(hash) => Ok(hash),
-			None => Ok(self.client.request("chain_getFinalizedHead", rpc_params![]).await?),
+			None => Ok(self.rpc.chain_get_finalized_head().await?),
 		}
 	}
 
@@ -197,7 +135,8 @@ impl ApiClient {
 		read: &str,
 		decode: impl Fn(&[u8]) -> color_eyre::Result<R>,
 	) -> Result<Option<R>, ClientError> {
-		self.request_hex("state_getStorage", rpc_params![format!("0x{}", hex::encode(key)), hash])
+		self.rpc
+			.state_get_storage(key, Some(hash))
 			.await?
 			.map(|bytes| decode(&bytes))
 			.transpose()
@@ -211,10 +150,7 @@ impl ApiClient {
 		method: &str,
 		decode: impl Fn(&[u8]) -> color_eyre::Result<R>,
 	) -> Result<R, ClientError> {
-		let bytes = self
-			.request_hex("state_call", rpc_params![method, "0x", hash])
-			.await?
-			.ok_or_else(|| ClientError::Other(format!("empty response from {method}")))?;
+		let bytes = self.rpc.state_call(method, None, Some(hash)).await?;
 		decode(&bytes).map_err(|e| ClientError::Other(format!("Failed to decode {method}: {e}")))
 	}
 
@@ -438,9 +374,9 @@ impl ApiClient {
 
 	pub async fn extract_parainherent(&self, maybe_hash: Option<H256>) -> Result<InherentData, ClientError> {
 		let hash = self.resolve_hash(maybe_hash).await?;
-		let block: SignedBlock = self
-			.client
-			.request::<Option<_>>("chain_getBlock", rpc_params![hash])
+		let block = self
+			.rpc
+			.chain_get_block(Some(hash))
 			.await?
 			.ok_or_else(|| ClientError::Other(format!("block {hash:?} not found via chain_getBlock")))?;
 		let para_inherent = block
@@ -448,9 +384,7 @@ impl ApiClient {
 			.extrinsics
 			.get(1)
 			.ok_or_else(|| ClientError::Other("`ParaInherent` extrinsic missing at index #1".to_string()))?;
-		let para_inherent = hex::decode(para_inherent.trim_start_matches("0x"))
-			.map_err(|e| ClientError::Other(format!("invalid ParaInherent extrinsic hex: {e}")))?;
-		decode_parainherent(&para_inherent)
+		decode_parainherent(&para_inherent.0)
 			.map_err(|e| ClientError::Other(format!("Failed to decode ParaInherent: {e}")))
 	}
 
@@ -459,26 +393,20 @@ impl ApiClient {
 		&self,
 		maybe_block_number: Option<BlockNumber>,
 	) -> Result<Option<H256>, ClientError> {
-		Ok(match maybe_block_number {
-			Some(number) => self.client.request("chain_getBlockHash", rpc_params![number]).await?,
-			None => self.client.request("chain_getBlockHash", rpc_params![]).await?,
-		})
+		Ok(self.rpc.chain_get_block_hash(maybe_block_number.map(Into::into)).await?)
 	}
 
 	pub async fn legacy_get_chain_name(&self) -> Result<String, ClientError> {
-		self.client.request("system_chain", rpc_params![]).await
+		Ok(self.rpc.system_chain().await?)
 	}
 
 	pub async fn stream_best_block_headers(&self) -> Result<HeaderStream, ClientError> {
-		self.subscribe_headers("chain_subscribeNewHeads", "chain_unsubscribeNewHeads")
-			.await
+		Ok(Self::header_stream(self.rpc.chain_subscribe_new_heads().await?))
 	}
 
 	/// Finalized headers, with blocks skipped by finality jumps filled in.
 	pub async fn stream_finalized_block_headers(&self) -> Result<HeaderStream, ClientError> {
-		let headers = self
-			.subscribe_headers("chain_subscribeFinalizedHeads", "chain_unsubscribeFinalizedHeads")
-			.await?;
+		let headers = Self::header_stream(self.rpc.chain_subscribe_finalized_heads().await?);
 		let client = self.clone();
 		let last_number = Arc::new(Mutex::new(None::<BlockNumber>));
 		Ok(HeaderStream(
@@ -513,9 +441,9 @@ impl ApiClient {
 		))
 	}
 
-	async fn subscribe_headers(&self, method: &str, unsubscribe: &str) -> Result<HeaderStream, ClientError> {
-		let subscription = self.client.subscribe::<Header>(method, unsubscribe, rpc_params![]).await?;
-		Ok(HeaderStream(
+	/// Pairs each header with its hash, computed locally from the header encoding.
+	fn header_stream(subscription: RpcSubscription<Header>) -> HeaderStream {
+		HeaderStream(
 			subscription
 				.map(|item| {
 					let header = item?;
@@ -523,7 +451,7 @@ impl ApiClient {
 					Ok((header, hash))
 				})
 				.boxed(),
-		))
+		)
 	}
 }
 
@@ -538,20 +466,18 @@ pub async fn build_online_client(url: &str, mode: ApiClientMode) -> Result<ApiCl
 		.build(url)
 		.await
 		.map_err(|e| format!("Cannot construct RPC client: {e}"))?;
-	let client = match mode {
-		ApiClientMode::RPC => Transport::Ws(Arc::new(ws)),
+	let ws = RpcClient::new(ws);
+	let rpc = match mode {
+		ApiClientMode::RPC => ws,
 		ApiClientMode::Light => {
 			let chainspec: Box<serde_json::value::RawValue> = ws
 				.request("sync_state_genSyncSpec", rpc_params![true])
 				.await
 				.map_err(|e| format!("Cannot fetch chainspec: {e}"))?;
 			// Skip two finalized heads so smoldot doesn't start from the chain spec's block.
-			let mut heads = ws
-				.subscribe::<Box<serde_json::value::RawValue>, _>(
-					"chain_subscribeFinalizedHeads",
-					rpc_params![],
-					"chain_unsubscribeFinalizedHeads",
-				)
+			// Keep `ws` alive until bootstrap ends: dropping the last handle closes the connection.
+			let mut heads = LegacyRpcMethods::<IntrospectorConfig>::new(ws.clone())
+				.chain_subscribe_finalized_heads()
 				.await
 				.map_err(|e| format!("Cannot subscribe to finalized heads: {e}"))?;
 			for _ in 0..2 {
@@ -564,10 +490,10 @@ pub async fn build_online_client(url: &str, mode: ApiClientMode) -> Result<ApiCl
 			}
 			let (_client, rpc) =
 				LightClient::relay_chain(chainspec.get()).map_err(|e| format!("Cannot construct LightClient: {e}"))?;
-			Transport::Light(rpc)
+			RpcClient::new(rpc)
 		},
 	};
-	Ok(ApiClient { client })
+	Ok(ApiClient { rpc: LegacyRpcMethods::new(rpc) })
 }
 
 async fn join_requests<I, T>(fut: I) -> Result<Vec<T>, ClientError>

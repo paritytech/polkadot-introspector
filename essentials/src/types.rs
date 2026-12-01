@@ -73,6 +73,12 @@ impl fmt::Display for AccountId32 {
 	}
 }
 
+impl serde::Serialize for AccountId32 {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_str(self)
+	}
+}
+
 impl std::str::FromStr for AccountId32 {
 	type Err = String;
 

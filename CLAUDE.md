@@ -16,13 +16,13 @@ The project follows a shared library pattern:
 
 ### Key Components
 
-**essentials/src/api/** - API client layer that calls the node's JSON-RPC methods directly through jsonrpsee, over websocket or an embedded smoldot light client (`subxt-lightclient`). Key files: `api_client.rs` (RPC calls and transport), `executor.rs` (request execution), `storage.rs` (storage access), `decode.rs` (decoders).
+**essentials/src/api/** - API client layer on subxt's metadata-free RPC layer (`subxt-rpcs`: `RpcClient` + `LegacyRpcMethods`), over websocket or an embedded smoldot light client (`subxt-lightclient`). No `OnlineClient`, so runtime metadata is never fetched. Key files: `api_client.rs` (RPC calls and transport), `executor.rs` (request execution), `storage.rs` (storage access), `decode.rs` (decoders).
 
 **essentials/src/collector/** - Collects chain data per block and stores it, then broadcasts updates to subscribers over a WebSocket endpoint (`collector/ws.rs`). Telemetry is separate: `telemetry_feed.rs` and `telemetry_subscription.rs`.
 
 **essentials/src/chain_*.rs** - Blockchain subscription patterns: `chain_subscription.rs` and `chain_head_subscription.rs` (live chain head), `historical_subscription.rs` (block range queries), `chain_events.rs` (decoded events).
 
-**Decoding** - Chain data is decoded without runtime metadata, by hand-written decoders in `essentials/src/api/decode.rs`. They decode strictly, so a runtime layout change fails loud and the decoder has to be updated. Avoid depending on polkadot-primitives or subxt, which would tie releases to SDK and metadata bumps again.
+**Decoding** - Chain data is decoded without runtime metadata, by hand-written decoders in `essentials/src/api/decode.rs`. They decode strictly, so a runtime layout change fails loud and the decoder has to be updated. Avoid depending on polkadot-primitives or subxt's metadata-driven APIs (`subxt` crate, `OnlineClient`, codegen), which would tie releases to SDK and metadata bumps again.
 
 ### CLI Pattern
 
