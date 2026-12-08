@@ -16,6 +16,7 @@
 
 use crate::{
 	RELAY_CHAIN_ID_STR,
+	aura_slots::{MissCause, MissedAuraSlot, MissedSlotKind},
 	types::{DisputesTracker, ParachainProgressUpdate},
 };
 use clap::Parser;
@@ -74,6 +75,10 @@ struct MetricsInner {
 	relay_skipped_slots: IntCounterVec,
 	/// Tracks authors that missed their slots in the relay chain
 	relay_authors_missing_slots: IntCounterVec,
+	/// Number of Aura slots missed by parachain collators
+	para_missed_aura_slots: IntCounterVec,
+	/// Tracks collators that missed their Aura slots
+	collators_missing_slots: IntCounterVec,
 	/// Relay chain candidate metrics (backed, included, timed out)
 	relay_candidate_statuses: HistogramVec,
 	/// Number of slow availability events.
@@ -119,6 +124,8 @@ pub trait PrometheusMetrics {
 	fn on_bitfields(&self, nbitfields: u32, is_low: bool, para_id: u32);
 	/// Update metrics on skipped slot
 	fn on_skipped_slot(&self, update: &ParachainProgressUpdate);
+	/// Update metrics on a missed Aura slot
+	fn on_missed_aura_slot(&self, missed: &MissedAuraSlot, para_id: u32);
 	/// Update metrics on disputes
 	fn on_disputed(&self, dispute_outcome: &DisputesTracker, para_id: u32);
 	/// Update metrics on candidate inclusion
@@ -226,6 +233,22 @@ impl PrometheusMetrics for Metrics {
 		}
 	}
 
+	fn on_missed_aura_slot(&self, missed: &MissedAuraSlot, para_id: u32) {
+		if let Some(metrics) = &self.0 {
+			let para_string = para_id.to_string();
+			metrics
+				.para_missed_aura_slots
+				.with_label_values(&[&para_string, &missed.kind.to_string(), &missed.cause.to_string()])
+				.inc();
+			if let Some(collator) = &missed.collator {
+				metrics
+					.collators_missing_slots
+					.with_label_values(&[&para_string, collator, &missed.kind.to_string()])
+					.inc();
+			}
+		}
+	}
+
 	// Resets IntCounterVec metrics at the beginning to show proper charts in Prometheus
 	fn init_counters(&self, para_id: u32) {
 		if let Some(metrics) = &self.0 {
@@ -237,6 +260,14 @@ impl PrometheusMetrics for Metrics {
 			metrics.slow_avail_count.with_label_values(&[&para_string]).reset();
 			metrics.skipped_slots.with_label_values(&[&para_string]).reset();
 			metrics.relay_skipped_slots.with_label_values(&[&para_string]).reset();
+			for kind in [MissedSlotKind::Missed, MissedSlotKind::Short] {
+				for cause in [MissCause::Collator, MissCause::Relay, MissCause::Stall] {
+					metrics
+						.para_missed_aura_slots
+						.with_label_values(&[&para_string, &kind.to_string(), &cause.to_string()])
+						.reset();
+				}
+			}
 			metrics.disputes_stats.disputed_count.with_label_values(&[&para_string]).reset();
 			metrics
 				.disputes_stats
@@ -462,6 +493,23 @@ fn register_metrics(registry: &Registry) -> Result<Metrics> {
 			IntCounterVec::new(
 				Opts::new("pc_relay_authors_missing_slots", "Authors that missed their slots in the relay chain"),
 				&["block_number", "author_account"],
+			)?,
+			registry,
+		)?,
+		para_missed_aura_slots: prometheus_endpoint::register(
+			IntCounterVec::new(
+				Opts::new(
+					"pc_para_missed_aura_slots",
+					"Aura slots of a parachain without blocks (missed) or with fewer blocks than usual (short), by cause",
+				),
+				&["parachain_id", "kind", "cause"],
+			)?,
+			registry,
+		)?,
+		collators_missing_slots: prometheus_endpoint::register(
+			IntCounterVec::new(
+				Opts::new("pc_collators_missing_slots", "Missed or short Aura slots blamed on their collators"),
+				&["parachain_id", "collator", "kind"],
 			)?,
 			registry,
 		)?,

@@ -16,13 +16,16 @@
 
 //! This module keep tracks of the statistics for the parachain events
 
-use crate::types::{DisputesTracker, ParachainProgressUpdate};
+use crate::{
+	aura_slots::{MissCause, MissedAuraSlot, MissedSlotKind},
+	types::{DisputesTracker, ParachainProgressUpdate},
+};
 use color_eyre::owo_colors::OwoColorize;
 use crossterm::style::Stylize;
 use mockall::automock;
 use polkadot_introspector_essentials::{chain_events::SubxtDisputeResult, types::H256};
 use std::{
-	collections::VecDeque,
+	collections::{BTreeMap, VecDeque},
 	default::Default,
 	fmt::{self, Display, Formatter},
 	time::Duration,
@@ -140,6 +143,7 @@ pub trait Stats {
 	fn on_bitfields(&mut self, nbits: u32, is_low: bool);
 	fn on_slow_availability(&mut self);
 	fn on_skipped_slot(&mut self, update: &ParachainProgressUpdate);
+	fn on_missed_aura_slot(&mut self, missed: &MissedAuraSlot);
 }
 
 #[derive(Clone, Default)]
@@ -154,6 +158,10 @@ pub struct ParachainStats {
 	skipped_slots: u32,
 	/// Last relay blocks for skipped slots
 	last_skipped_slot_blocks: VecDeque<SkippedSlotBlock>,
+	/// Number of missed and short Aura slots per kind and cause.
+	missed_aura_slots: BTreeMap<(MissedSlotKind, MissCause), u32>,
+	/// Number of missed and short Aura slots per collator blamed for them.
+	collators_missing_slots: BTreeMap<String, (u32, u32)>,
 	/// Number of candidates included.
 	included_count: u32,
 	/// Disputes stats
@@ -250,6 +258,18 @@ impl Stats for ParachainStats {
 		}
 		self.last_skipped_slot_blocks.push_back(SkippedSlotBlock::new(update))
 	}
+
+	/// Update counts of missed Aura slots
+	fn on_missed_aura_slot(&mut self, missed: &MissedAuraSlot) {
+		*self.missed_aura_slots.entry((missed.kind, missed.cause)).or_default() += 1;
+		if let Some(collator) = &missed.collator {
+			let counts = self.collators_missing_slots.entry(collator.clone()).or_default();
+			match missed.kind {
+				MissedSlotKind::Missed => counts.0 += 1,
+				MissedSlotKind::Short => counts.1 += 1,
+			}
+		}
+	}
 }
 
 impl Display for ParachainStats {
@@ -285,6 +305,29 @@ impl Display for ParachainStats {
 			"Last blocks with skipped slots: {}",
 			join_skipped_slot_blocks_to_string(&self.last_skipped_slot_blocks).bright_purple()
 		)?;
+		writeln!(
+			f,
+			"Missed and short Aura slots by cause: {}",
+			self.missed_aura_slots
+				.iter()
+				.map(|((kind, cause), count)| format!("{} {} ({}), ", count, kind, cause))
+				.collect::<String>()
+				.trim_end_matches(", ")
+				.bright_purple()
+		)?;
+		if !self.collators_missing_slots.is_empty() {
+			let mut collators: Vec<_> = self.collators_missing_slots.iter().collect();
+			collators.sort_by_key(|(_, (missed, short))| std::cmp::Reverse((*missed, *short)));
+			writeln!(
+				f,
+				"Collators missing their slots (missed, short): {}",
+				collators
+					.iter()
+					.map(|(collator, (missed, short))| format!("\n    {} {} {}", collator, missed, short))
+					.collect::<String>()
+					.bright_purple()
+			)?;
+		}
 		writeln!(f, "Average bitfileds: {:.3}", self.bitfields.value())?;
 		writeln!(
 			f,

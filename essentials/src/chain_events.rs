@@ -56,6 +56,8 @@ pub struct SubxtCandidateEvent {
 	pub event_type: SubxtCandidateEventType,
 	/// Core index
 	pub core_idx: u32,
+	/// Head data of the parachain block: the encoded header for Cumulus chains
+	pub head_data: Vec<u8>,
 }
 
 /// A helper structure to keep track of a dispute and it's relay parent

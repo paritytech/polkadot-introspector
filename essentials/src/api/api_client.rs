@@ -20,12 +20,13 @@
 
 use crate::{
 	api::decode::{
-		DecodedBabeEpoch, DecodedDispute, babe_current_slot_key, decode_account_id, decode_account_keys,
-		decode_availability_cores, decode_babe_epoch, decode_candidate_events, decode_claim_queue, decode_disputes,
-		decode_hrmp_channel, decode_hrmp_channel_digests, decode_para_ids, decode_parainherent,
-		decode_queued_authority_discovery_keys, decode_session_index, decode_slot, decode_timestamp,
-		decode_validator_groups, hrmp_channel_digests_key, hrmp_channels_key, hrmp_egress_channels_index_key,
-		para_session_account_keys_key, queued_keys_key, session_key_owner_key, timestamp_now_key,
+		DecodedBabeEpoch, DecodedDispute, aura_authorities_key, babe_current_slot_key, decode_account_id,
+		decode_account_keys, decode_aura_authorities, decode_availability_cores, decode_babe_epoch,
+		decode_candidate_events, decode_claim_queue, decode_disputes, decode_hrmp_channel, decode_hrmp_channel_digests,
+		decode_para_ids, decode_parainherent, decode_queued_authority_discovery_keys, decode_session_index,
+		decode_slot, decode_timestamp, decode_validator_groups, hrmp_channel_digests_key, hrmp_channels_key,
+		hrmp_egress_channels_index_key, para_session_account_keys_key, queued_keys_key, session_key_owner_key,
+		timestamp_now_key,
 	},
 	chain_events::SubxtCandidateEvent,
 	types::{
@@ -278,9 +279,22 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 			.await
 	}
 
-	pub async fn get_babe_key_owner(&self, hash: H256, public: &[u8]) -> Result<Option<AccountId32>, ClientError> {
-		let key = session_key_owner_key(*b"babe", public);
+	pub async fn get_session_key_owner(
+		&self,
+		hash: H256,
+		key_type: [u8; 4],
+		public: &[u8],
+	) -> Result<Option<AccountId32>, ClientError> {
+		let key = session_key_owner_key(key_type, public);
 		self.storage_via_rpc(hash, &key, "Session.KeyOwner", decode_account_id).await
+	}
+
+	/// Reads `Aura::Authorities` of a parachain.
+	pub async fn get_aura_authorities(&self, hash: H256) -> Result<Vec<[u8; 32]>, ClientError> {
+		Ok(self
+			.storage_via_rpc(hash, &aura_authorities_key(), "Aura.Authorities", decode_aura_authorities)
+			.await?
+			.unwrap_or_default())
 	}
 
 	pub async fn get_occupied_cores(&self, hash: H256) -> Result<Vec<CoreOccupied>, ClientError> {

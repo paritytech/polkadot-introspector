@@ -53,6 +53,7 @@ use tokio::sync::broadcast::Sender as BroadcastSender;
 use tracker::SubxtTracker;
 use tracker_storage::TrackerStorage;
 
+mod aura_slots;
 mod message_queues_tracker;
 mod parachain_block_info;
 mod prometheus;
@@ -102,6 +103,13 @@ pub(crate) struct ParachainTracerOptions {
 	/// Defines client to communicate with rpc node.
 	#[clap(long = "client", default_value_t, value_enum)]
 	pub api_client_mode: ApiClientMode,
+	/// Parachain node as `<PARA_ID>=<URL>`, used to name collators that missed their Aura slots.
+	/// Can be repeated. Always uses the RPC client.
+	#[clap(long = "collator-ws", value_parser = parse_collator_ws)]
+	collator_ws: Vec<(u32, String)>,
+	/// SS58 prefix for collator addresses, e.g. 0 for Polkadot, 2 for Kusama.
+	#[clap(long = "ss58-prefix", default_value = "42", value_parser = clap::value_parser!(u16).range(0..16384))]
+	ss58_prefix: u16,
 	/// Run in historical mode to trace parachains between specific blocks instead of following live chain progress
 	#[clap(name = "historical", long, requires = "from", requires = "to", conflicts_with = "subscribe_mode")]
 	is_historical: bool,
@@ -118,6 +126,12 @@ pub(crate) struct ParachainTracerOptions {
 	pub verbose: init::VerbosityOptions,
 	#[clap(flatten)]
 	pub retry: RetryOptions,
+}
+
+fn parse_collator_ws(value: &str) -> Result<(u32, String), String> {
+	let (para_id, url) = value.split_once('=').ok_or("expected `<PARA_ID>=<URL>`")?;
+	let para_id = para_id.parse().map_err(|e| format!("invalid parachain id `{para_id}`: {e}"))?;
+	Ok((para_id, url.to_string()))
 }
 
 #[derive(Clone)]
@@ -322,6 +336,9 @@ impl ParachainTracer {
 		api_service: CollectorStorageApi,
 	) -> tokio::task::JoinHandle<()> {
 		let mut tracker = SubxtTracker::new(para_id);
+		if let Some((_, url)) = self.opts.collator_ws.iter().rfind(|(id, _)| *id == para_id) {
+			tracker.set_collator_rpc(url.clone(), self.opts.retry.clone(), self.opts.ss58_prefix);
+		}
 		let storage = TrackerStorage::new(para_id, api_service.storage());
 
 		let metrics = self.metrics.clone();

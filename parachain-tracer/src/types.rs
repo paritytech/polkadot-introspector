@@ -14,7 +14,10 @@
 // You should have received a copy of the GNU General Public License
 // along with polkadot-introspector.  If not, see <http://www.gnu.org/licenses/>.
 
-use crate::utils::{extract_misbehaving_validators, extract_validator_addresses, extract_votes, format_ts};
+use crate::{
+	aura_slots::MissedAuraSlot,
+	utils::{extract_misbehaving_validators, extract_validator_addresses, extract_votes, format_ts},
+};
 use color_eyre::owo_colors::OwoColorize;
 use crossterm::style::Stylize;
 use parity_scale_codec::{Decode, Encode};
@@ -135,6 +138,8 @@ pub enum ParachainConsensusEvent {
 	NewSession(u32),
 	/// HRMP messages queues for inbound and outbound transfers
 	MessageQueues(Vec<(u32, SubxtHrmpChannel)>, Vec<(u32, SubxtHrmpChannel)>),
+	/// An Aura slot of the para got no blocks or fewer than usual
+	MissedAuraSlot(MissedAuraSlot),
 }
 
 #[derive(Clone, Default)]
@@ -225,6 +230,19 @@ impl Display for ParachainConsensusEvent {
 			ParachainConsensusEvent::Disputed(outcome) => {
 				writeln!(f, "\t- {}", "💔 Dispute tracked:".to_string().bold())?;
 				write!(f, "{}", outcome)
+			},
+			ParachainConsensusEvent::MissedAuraSlot(missed) => {
+				writeln!(
+					f,
+					"\t- {} {} {}, {}/{} blocks, cause: {}, collator: {}",
+					format!("{} AURA SLOT", missed.kind.to_string().to_uppercase()).bold().red(),
+					missed.slot,
+					missed.kind,
+					missed.blocks,
+					missed.expected.map_or("?".to_string(), |expected| expected.to_string()),
+					missed.cause,
+					missed.collator.as_deref().unwrap_or("unknown")
+				)
 			},
 			ParachainConsensusEvent::SkippedSlot => {
 				writeln!(f, "\t- {}, no candidate backed", "SLOW BACKING".to_string().bold().red(),)

@@ -16,6 +16,7 @@
 
 //! This module tracks parachain blocks.
 use crate::{
+	aura_slots::{AuraSlotTracker, MissedAuraSlot},
 	message_queues_tracker::MessageQueuesTracker,
 	parachain_block_info::{BlockAvailability, ParachainBlockInfo, ParachainBlockState},
 	prometheus::PrometheusMetrics,
@@ -26,8 +27,12 @@ use crate::{
 };
 use log::{error, info};
 use polkadot_introspector_essentials::{
+	chain_events::SubxtCandidateEventType,
 	collector::{BackedCandidateInfo, DisputeInfo, NewHeadEvent},
-	types::{AvailabilityBitfield, BlockNumber, CoreOccupied, DisputeStatementSet, H256, Timestamp, ValidatorIndex},
+	types::{
+		AvailabilityBitfield, BlockNumber, CoreOccupied, DisputeStatementSet, H256, Slot, Timestamp, ValidatorIndex,
+	},
+	utils::RetryOptions,
 };
 use std::{collections::HashMap, default::Default, time::Duration};
 
@@ -82,6 +87,10 @@ pub struct SubxtTracker {
 	message_queues: MessageQueuesTracker,
 	/// Current forks
 	relay_forks: Vec<ForkTracker>,
+	/// Finds missed Aura slots of the parachain
+	aura_slots: AuraSlotTracker,
+	/// Aura slots missed in the current relay chain block
+	missed_aura_slots: Vec<MissedAuraSlot>,
 }
 
 impl SubxtTracker {
@@ -103,7 +112,14 @@ impl SubxtTracker {
 			previous_included_at: None,
 			message_queues: Default::default(),
 			relay_forks: vec![],
+			aura_slots: Default::default(),
+			missed_aura_slots: vec![],
 		}
+	}
+
+	/// Names collators of missed Aura slots using the parachain RPC at `url`
+	pub fn set_collator_rpc(&mut self, url: String, retry: RetryOptions, ss58_prefix: u16) {
+		self.aura_slots = AuraSlotTracker::with_rpc(url, retry, ss58_prefix);
 	}
 
 	/// Saves new session to tracker's state
@@ -132,6 +148,8 @@ impl SubxtTracker {
 			)
 			.await?;
 			self.set_backed_candidates(block_number, new_head.candidates_backed.as_slice())
+				.await;
+			self.set_missed_aura_slots(new_head.candidate_heads.as_slice(), new_head.relay_slot)
 				.await;
 			self.set_core_assignment(block_hash, storage).await;
 			self.set_disputes(inherent.disputes.as_slice(), new_head.disputes_concluded.as_slice(), storage)
@@ -176,6 +194,7 @@ impl SubxtTracker {
 			self.notify_core_assignment(&mut progress);
 			self.notify_bitfield_propagation(&mut progress, stats, metrics);
 			self.notify_candidate_state(&mut progress, stats, metrics, storage).await;
+			self.notify_missed_aura_slots(&mut progress, stats, metrics);
 			self.notify_disputes(&mut progress, stats, metrics);
 			self.notify_active_message_queues(&mut progress);
 			self.notify_current_block_time(stats);
@@ -191,6 +210,7 @@ impl SubxtTracker {
 	pub fn maybe_reset_state(&mut self) {
 		self.new_session = None;
 		self.disputes.clear();
+		self.missed_aura_slots.clear();
 		self.candidates.values_mut().for_each(|v| {
 			v.retain(|v| {
 				v.is_some() &&
@@ -309,6 +329,18 @@ impl SubxtTracker {
 					},
 			}
 		}
+	}
+
+	async fn set_missed_aura_slots(
+		&mut self,
+		candidate_heads: &[(SubxtCandidateEventType, Vec<u8>)],
+		relay_slot: Option<Slot>,
+	) {
+		let relay_ts = self.current_relay_block.expect("set by caller; qed").ts;
+		self.missed_aura_slots = self
+			.aura_slots
+			.process(candidate_heads, relay_ts, relay_slot, self.new_session.is_some())
+			.await;
 	}
 
 	fn set_dropped_candidates(&mut self) {
@@ -479,6 +511,19 @@ impl SubxtTracker {
 					.events
 					.push(ParachainConsensusEvent::SlowBitfieldPropagation(availability.current, availability.max));
 			}
+		}
+	}
+
+	fn notify_missed_aura_slots(
+		&self,
+		progress: &mut ParachainProgressUpdate,
+		stats: &mut impl Stats,
+		metrics: &impl PrometheusMetrics,
+	) {
+		for missed in &self.missed_aura_slots {
+			progress.events.push(ParachainConsensusEvent::MissedAuraSlot(missed.clone()));
+			stats.on_missed_aura_slot(missed);
+			metrics.on_missed_aura_slot(missed, self.para_id);
 		}
 	}
 
@@ -682,6 +727,74 @@ mod test_maybe_reset_state {
 
 		assert!(tracker.new_session.is_none());
 		assert!(tracker.disputes.is_empty());
+	}
+}
+
+#[cfg(test)]
+mod test_missed_aura_slots {
+	use super::*;
+	use crate::{
+		aura_slots::{MissCause, MissedSlotKind},
+		prometheus::MockPrometheusMetrics,
+		stats::MockStats,
+	};
+	use parity_scale_codec::Encode;
+	use polkadot_introspector_essentials::types::{Digest, DigestItem, Header};
+
+	const RELAY_SLOT: Slot = 290_000_000;
+	const RELAY_TS: Timestamp = RELAY_SLOT * 6000;
+
+	fn included_head(number: u32, slot: Slot) -> (SubxtCandidateEventType, Vec<u8>) {
+		let header = Header {
+			parent_hash: H256::zero(),
+			number,
+			state_root: H256::zero(),
+			extrinsics_root: H256::zero(),
+			digest: Digest { logs: vec![DigestItem::PreRuntime(*b"aura", slot.encode())] },
+		};
+		(SubxtCandidateEventType::Included, header.encode())
+	}
+
+	async fn inject(tracker: &mut SubxtTracker, n: u64, heads: &[(SubxtCandidateEventType, Vec<u8>)]) {
+		tracker.current_relay_block = Some(Block { num: n as u32, ts: RELAY_TS + n * 6000, hash: H256::random() });
+		tracker.set_missed_aura_slots(heads, Some(RELAY_SLOT + n)).await;
+	}
+
+	#[tokio::test]
+	async fn test_reports_missed_slot_and_excuses_session_change() {
+		// 12 second Aura slots: two relay slots each
+		let slot = RELAY_SLOT / 2;
+		let mut tracker = SubxtTracker::new(100);
+		inject(&mut tracker, 0, &[included_head(1, slot)]).await;
+		inject(&mut tracker, 1, &[]).await;
+		inject(&mut tracker, 2, &[]).await;
+		inject(&mut tracker, 3, &[]).await;
+		assert!(tracker.missed_aura_slots.is_empty());
+		inject(&mut tracker, 4, &[included_head(2, slot + 2)]).await;
+
+		let mut progress = ParachainProgressUpdate::default();
+		let mut stats = MockStats::default();
+		stats.expect_on_missed_aura_slot().once().returning(|_| ());
+		let mut metrics = MockPrometheusMetrics::default();
+		metrics.expect_on_missed_aura_slot().once().returning(|_, _| ());
+		tracker.notify_missed_aura_slots(&mut progress, &mut stats, &metrics);
+		assert!(matches!(
+			progress.events.as_slice(),
+			[ParachainConsensusEvent::MissedAuraSlot(missed)]
+				if missed.slot == slot + 1 && missed.kind == MissedSlotKind::Missed && missed.cause == MissCause::Collator
+		));
+		tracker.maybe_reset_state();
+		assert!(tracker.missed_aura_slots.is_empty());
+
+		// A slot at a relay session change is not blamed on its collator
+		inject(&mut tracker, 5, &[]).await;
+		tracker.inject_new_session(7);
+		inject(&mut tracker, 6, &[]).await;
+		inject(&mut tracker, 8, &[included_head(3, slot + 4)]).await;
+		assert!(matches!(
+			tracker.missed_aura_slots.as_slice(),
+			[missed] if missed.slot == slot + 3 && missed.cause == MissCause::Relay
+		));
 	}
 }
 
