@@ -68,8 +68,8 @@ pub enum Request {
 	GetBabeRandomness(H256),
 	GetBabeAuthorithies(H256),
 	GetBabeCurrentSlot(H256),
-	GetSessionKeyOwner(H256, [u8; 4], [u8; 32]),
-	GetAuraAuthorities(H256),
+	GetBabeKeyOwner(H256, [u8; 32]),
+	GetBabeSlotDuration(H256),
 }
 
 /// Response types for APIs.
@@ -113,10 +113,10 @@ enum Response {
 	BabeAuthorithies(Vec<([u8; 32], u64)>),
 	/// Babe current slot
 	BabeCurrentSlot(Option<Slot>),
-	/// Owner of a session key
-	SessionKeyOwner(Option<AccountId32>),
-	/// Aura authorities of a parachain
-	AuraAuthorities(Vec<[u8; 32]>),
+	/// Babe key owner
+	BabeKeyOwner(Option<AccountId32>),
+	/// Babe slot duration in ms
+	BabeSlotDuration(u64),
 }
 
 #[derive(Debug, Error)]
@@ -175,8 +175,7 @@ impl RequestExecutorBackend {
 
 	async fn run(&mut self, from_frontend: PriorityReceiver<ExecutorMessage>) -> color_eyre::Result<()> {
 		loop {
-			// Fails only once every frontend is dropped, so close
-			match from_frontend.recv().await.unwrap_or(ExecutorMessage::Close) {
+			match from_frontend.recv().await? {
 				ExecutorMessage::Close => return Ok(()),
 				ExecutorMessage::Rpc(tx, request) => {
 					match self.execute_request(&request).await {
@@ -239,9 +238,8 @@ impl RequestExecutorBackend {
 			GetBabeRandomness(hash) => BabeRandomness(client.get_babe_randomness(hash).await?),
 			GetBabeAuthorithies(hash) => BabeAuthorithies(client.get_babe_authorities(hash).await?),
 			GetBabeCurrentSlot(hash) => BabeCurrentSlot(client.get_babe_current_slot(hash).await?),
-			GetSessionKeyOwner(hash, key_type, key) =>
-				SessionKeyOwner(client.get_session_key_owner(hash, key_type, &key).await?),
-			GetAuraAuthorities(hash) => AuraAuthorities(client.get_aura_authorities(hash).await?),
+			GetBabeKeyOwner(hash, key) => BabeKeyOwner(client.get_babe_key_owner(hash, &key).await?),
+			GetBabeSlotDuration(hash) => BabeSlotDuration(client.get_babe_slot_duration(hash).await?),
 		};
 
 		Ok(response)
@@ -326,7 +324,7 @@ impl RequestExecutor {
 			let shutdown_tx = shutdown_tx.clone();
 			tokio::spawn(async move {
 				if let Err(e) = backend.run(from_frontend).await {
-					error!("Request Executor Backend failed to run, sending a shutdown signal: {:?}", e);
+					error!("Request Executor Backend failed to run, closing the application: {:?}", e);
 					let _ = shutdown_tx.send(());
 				}
 			});
@@ -501,22 +499,20 @@ impl RequestExecutor {
 		wrap_backend_call!(self, url, GetBabeCurrentSlot, BabeCurrentSlot, hash)
 	}
 
-	/// Returns the account owning a session key of the given type (e.g. `*b"babe"`, `*b"aura"`).
-	pub async fn get_session_key_owner(
+	pub async fn get_babe_key_owner(
 		&mut self,
 		url: &str,
 		hash: H256,
-		key_type: [u8; 4],
 		key: [u8; 32],
 	) -> color_eyre::Result<Option<AccountId32>, RequestExecutorError> {
-		wrap_backend_call!(self, url, GetSessionKeyOwner, SessionKeyOwner, hash, key_type, key)
+		wrap_backend_call!(self, url, GetBabeKeyOwner, BabeKeyOwner, hash, key)
 	}
 
-	pub async fn get_aura_authorities(
+	pub async fn get_babe_slot_duration(
 		&mut self,
 		url: &str,
 		hash: H256,
-	) -> color_eyre::Result<Vec<[u8; 32]>, RequestExecutorError> {
-		wrap_backend_call!(self, url, GetAuraAuthorities, AuraAuthorities, hash)
+	) -> color_eyre::Result<u64, RequestExecutorError> {
+		wrap_backend_call!(self, url, GetBabeSlotDuration, BabeSlotDuration, hash)
 	}
 }

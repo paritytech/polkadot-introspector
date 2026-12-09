@@ -330,26 +330,64 @@ pub fn decode_slot(bytes: &[u8]) -> Result<u64> {
 	u64::decode_all(&mut &bytes[..]).map_err(|e| eyre!("slot: cannot decode: {e}"))
 }
 
-/// Decodes parachain head data as a Cumulus header and returns its hash, number and Aura slot.
-/// Returns `None` for custom head data or headers without an Aura slot.
-pub fn decode_aura_head(head_data: &[u8]) -> Option<(H256, u32, u64)> {
+/// Engine id of Aura digest items.
+const AURA_ENGINE_ID: [u8; 4] = *b"aura";
+/// Index of `AuthoritiesChange` in the Aura `ConsensusLog`.
+const AURA_AUTHORITIES_CHANGE: u8 = 1;
+
+/// Decodes parachain head data as a Cumulus header and returns it with its Aura slot. Returns `None`
+/// for custom head data or headers without an Aura slot.
+pub fn decode_aura_head(head_data: &[u8]) -> Option<(Header, u64)> {
 	let header = Header::decode_all(&mut &head_data[..]).ok()?;
-	let slot = header.digest.logs.iter().find_map(|item| match item {
-		DigestItem::PreRuntime([b'a', b'u', b'r', b'a'], data) => u64::decode_all(&mut &data[..]).ok(),
+	let slot = aura_slot(&header)?;
+	Some((header, slot))
+}
+
+/// Returns the Aura slot of a parachain header, from its pre-runtime digest.
+pub fn aura_slot(header: &Header) -> Option<u64> {
+	header.digest.logs.iter().find_map(|item| match item {
+		DigestItem::PreRuntime(AURA_ENGINE_ID, data) => u64::decode_all(&mut &data[..]).ok(),
 		_ => None,
-	})?;
-	Some((hash_of(&header), header.number, slot))
+	})
 }
 
-/// Builds the storage key for the `Aura::Authorities` value of a parachain. It is a `StorageValue`,
-/// so the key is the bare `twox_128` pallet/storage prefix with no per-key hash.
-pub fn aura_authorities_key() -> Vec<u8> {
-	storage_prefix(b"Aura", b"Authorities")
+/// Returns whether a parachain header carries an Aura `AuthoritiesChange` consensus log.
+pub fn has_aura_authorities_change(header: &Header) -> bool {
+	header.digest.logs.iter().any(
+		|item| matches!(item, DigestItem::Consensus(AURA_ENGINE_ID, data) if data.first() == Some(&AURA_AUTHORITIES_CHANGE)),
+	)
 }
 
-/// Decodes `Aura::Authorities`: a vector of 32-byte public keys.
-pub fn decode_aura_authorities(bytes: &[u8]) -> Result<Vec<[u8; 32]>> {
-	Vec::<[u8; 32]>::decode_all(&mut &bytes[..]).map_err(|e| eyre!("aura_authorities: cannot decode: {e}"))
+/// Returns whether a header carries a runtime upgrade.
+pub fn has_runtime_upgrade(header: &Header) -> bool {
+	header.digest.logs.contains(&DigestItem::RuntimeEnvironmentUpdated)
+}
+
+/// Builds the storage key for the `Session::Validators` value. It is a `StorageValue`, so the key is
+/// the bare `twox_128` pallet/storage prefix with no per-key hash.
+pub fn session_validators_key() -> Vec<u8> {
+	storage_prefix(b"Session", b"Validators")
+}
+
+/// Decodes `Session::Validators`: a vector of account ids.
+pub fn decode_session_validators(bytes: &[u8]) -> Result<Vec<AccountId32>> {
+	Vec::<AccountId32>::decode_all(&mut &bytes[..]).map_err(|e| eyre!("session_validators: cannot decode: {e}"))
+}
+
+/// Decodes the slot duration in ms from the `BabeApi_configuration` result. `slot_duration` is its
+/// first field; the rest is ignored.
+pub fn decode_babe_slot_duration(bytes: &[u8]) -> Result<u64> {
+	u64::decode(&mut &bytes[..]).map_err(|e| eyre!("babe_configuration: cannot decode: {e}"))
+}
+
+/// Decodes the `AuraApi_slot_duration` result: the slot duration in ms.
+pub fn decode_aura_slot_duration(bytes: &[u8]) -> Result<u64> {
+	u64::decode_all(&mut &bytes[..]).map_err(|e| eyre!("aura_slot_duration: cannot decode: {e}"))
+}
+
+/// Decodes the `TargetBlockRate_target_block_rate` result: the target blocks per relay chain slot.
+pub fn decode_target_block_rate(bytes: &[u8]) -> Result<u32> {
+	u32::decode_all(&mut &bytes[..]).map_err(|e| eyre!("target_block_rate: cannot decode: {e}"))
 }
 
 /// Builds the storage key for the `Timestamp::Now` value. It is a `StorageValue`, so the key is the
@@ -624,11 +662,40 @@ mod tests {
 				],
 			},
 		};
-		assert_eq!(decode_aura_head(&header.encode()), Some((hash_of(&header), 7, 123_456)));
+		assert_eq!(decode_aura_head(&header.encode()), Some((header.clone(), 123_456)));
+		assert!(!has_aura_authorities_change(&header));
+		assert!(!has_runtime_upgrade(&header));
 		// Custom head data and headers without an Aura slot are skipped
 		assert_eq!(decode_aura_head(&[1, 2, 3]), None);
 		header.digest.logs.remove(0);
 		assert_eq!(decode_aura_head(&header.encode()), None);
+	}
+
+	#[test]
+	fn finds_aura_authorities_change_and_runtime_upgrade() {
+		let mut header = Header {
+			parent_hash: H256::zero(),
+			number: 7,
+			state_root: H256::zero(),
+			extrinsics_root: H256::zero(),
+			digest: crate::types::Digest { logs: vec![DigestItem::RuntimeEnvironmentUpdated] },
+		};
+		assert!(has_runtime_upgrade(&header));
+		// `OnDisabled(3)` is not a change of the set
+		header.digest.logs = vec![DigestItem::Consensus(*b"aura", (2u8, 3u32).encode())];
+		assert!(!has_aura_authorities_change(&header));
+		header.digest.logs = vec![DigestItem::Consensus(*b"aura", (1u8, vec![[1u8; 32]]).encode())];
+		assert!(has_aura_authorities_change(&header));
+		header.digest.logs = vec![DigestItem::Consensus(*b"BABE", (1u8, vec![[1u8; 32]]).encode())];
+		assert!(!has_aura_authorities_change(&header));
+	}
+
+	#[test]
+	fn decodes_babe_slot_duration() {
+		// slot_duration, epoch_length, c, then fields the decoder ignores
+		let bytes = (6000u64, 2400u64, (1u64, 4u64), Vec::<([u8; 32], u64)>::new()).encode();
+		assert_eq!(decode_babe_slot_duration(&bytes).unwrap(), 6000);
+		assert!(decode_babe_slot_duration(&[1, 2]).is_err());
 	}
 
 	#[test]

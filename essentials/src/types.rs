@@ -64,23 +64,12 @@ fn ss58_checksum(data: &[u8]) -> [u8; 2] {
 	[hash[0], hash[1]]
 }
 
-impl AccountId32 {
-	/// SS58 address with the network `prefix`, which must be below 16384.
-	pub fn to_ss58(&self, prefix: u16) -> String {
-		let mut data = if prefix < 64 {
-			vec![prefix as u8]
-		} else {
-			vec![((prefix & 0b1111_1100) >> 2) as u8 | 0b0100_0000, (prefix >> 8) as u8 | ((prefix & 0b11) << 6) as u8]
-		};
-		data.extend_from_slice(&self.0);
-		data.extend_from_slice(&ss58_checksum(&data));
-		bs58::encode(data).into_string()
-	}
-}
-
 impl fmt::Display for AccountId32 {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.write_str(&self.to_ss58(42))
+		let mut data = vec![42u8];
+		data.extend_from_slice(&self.0);
+		data.extend_from_slice(&ss58_checksum(&data));
+		f.write_str(&bs58::encode(data).into_string())
 	}
 }
 
@@ -114,7 +103,7 @@ pub struct Header {
 	pub digest: Digest,
 }
 
-/// A block digest. Items are part of the hashed encoding; only the Aura slot is read.
+/// A block digest. Items are part of the hashed encoding; only the Aura items are read.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct Digest {
 	pub logs: Vec<DigestItem>,
@@ -247,8 +236,6 @@ mod tests {
 		let account: AccountId32 = ALICE.parse().unwrap();
 		assert_eq!(hex::encode(account.0), "d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d");
 		assert_eq!(account.to_string(), ALICE);
-		assert_eq!(account.to_ss58(0), "15oF4uVJwmo4TdGW7VfQxNLavjCXviqxT9S1MgbjMNHr6Sp5");
-		assert_eq!(account.to_ss58(2), "HNZata7iMYWmk5RvZRTiAsSDhV8366zq2YGb3tLH5Upf74F");
 	}
 
 	/// Polkadot mainnet block #20000000, fetched with `chain_getHeader`.

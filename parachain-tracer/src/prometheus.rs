@@ -16,7 +16,7 @@
 
 use crate::{
 	RELAY_CHAIN_ID_STR,
-	aura_slots::{MissCause, MissedAuraSlot, MissedSlotKind},
+	aura_slots::ClosedSlot,
 	types::{DisputesTracker, ParachainProgressUpdate},
 };
 use clap::Parser;
@@ -75,10 +75,12 @@ struct MetricsInner {
 	relay_skipped_slots: IntCounterVec,
 	/// Tracks authors that missed their slots in the relay chain
 	relay_authors_missing_slots: IntCounterVec,
-	/// Number of Aura slots missed by parachain collators
-	para_missed_aura_slots: IntCounterVec,
-	/// Tracks collators that missed their Aura slots
+	/// Aura slots with a finding, per collator and kind
 	collators_missing_slots: IntCounterVec,
+	/// Closed Aura slots per collator
+	collators_owned_slots: IntCounterVec,
+	/// Expected minus built blocks over the Aura slots with a finding, per collator
+	collators_missing_blocks: IntCounterVec,
 	/// Relay chain candidate metrics (backed, included, timed out)
 	relay_candidate_statuses: HistogramVec,
 	/// Number of slow availability events.
@@ -124,8 +126,8 @@ pub trait PrometheusMetrics {
 	fn on_bitfields(&self, nbitfields: u32, is_low: bool, para_id: u32);
 	/// Update metrics on skipped slot
 	fn on_skipped_slot(&self, update: &ParachainProgressUpdate);
-	/// Update metrics on a missed Aura slot
-	fn on_missed_aura_slot(&self, missed: &MissedAuraSlot, para_id: u32);
+	/// Update metrics on a closed Aura slot of a parachain
+	fn on_collator_slot(&self, slot: &ClosedSlot, para_id: u32);
 	/// Update metrics on disputes
 	fn on_disputed(&self, dispute_outcome: &DisputesTracker, para_id: u32);
 	/// Update metrics on candidate inclusion
@@ -233,18 +235,23 @@ impl PrometheusMetrics for Metrics {
 		}
 	}
 
-	fn on_missed_aura_slot(&self, missed: &MissedAuraSlot, para_id: u32) {
+	fn on_collator_slot(&self, slot: &ClosedSlot, para_id: u32) {
 		if let Some(metrics) = &self.0 {
 			let para_string = para_id.to_string();
+			let collator = slot.owner.to_string();
 			metrics
-				.para_missed_aura_slots
-				.with_label_values(&[&para_string, &missed.kind.to_string(), &missed.cause.to_string()])
+				.collators_owned_slots
+				.with_label_values(&[&para_string, &collator])
 				.inc();
-			if let Some(collator) = &missed.collator {
+			if let Some(kind) = slot.kind {
 				metrics
 					.collators_missing_slots
-					.with_label_values(&[&para_string, collator, &missed.kind.to_string()])
+					.with_label_values(&[&para_string, &collator, &kind.to_string()])
 					.inc();
+				metrics
+					.collators_missing_blocks
+					.with_label_values(&[&para_string, &collator])
+					.inc_by(slot.missing_blocks().into());
 			}
 		}
 	}
@@ -260,14 +267,6 @@ impl PrometheusMetrics for Metrics {
 			metrics.slow_avail_count.with_label_values(&[&para_string]).reset();
 			metrics.skipped_slots.with_label_values(&[&para_string]).reset();
 			metrics.relay_skipped_slots.with_label_values(&[&para_string]).reset();
-			for kind in [MissedSlotKind::Missed, MissedSlotKind::Short] {
-				for cause in [MissCause::Collator, MissCause::Relay, MissCause::Stall] {
-					metrics
-						.para_missed_aura_slots
-						.with_label_values(&[&para_string, &kind.to_string(), &cause.to_string()])
-						.reset();
-				}
-			}
 			metrics.disputes_stats.disputed_count.with_label_values(&[&para_string]).reset();
 			metrics
 				.disputes_stats
@@ -496,20 +495,30 @@ fn register_metrics(registry: &Registry) -> Result<Metrics> {
 			)?,
 			registry,
 		)?,
-		para_missed_aura_slots: prometheus_endpoint::register(
+		collators_missing_slots: prometheus_endpoint::register(
 			IntCounterVec::new(
 				Opts::new(
-					"pc_para_missed_aura_slots",
-					"Aura slots of a parachain without blocks (missed) or with fewer blocks than usual (short), by cause",
+					"pc_collators_missing_slots",
+					"Aura slots of a collator with fewer blocks than expected: missed, short or dropped",
 				),
-				&["parachain_id", "kind", "cause"],
+				&["parachain_id", "collator", "kind"],
 			)?,
 			registry,
 		)?,
-		collators_missing_slots: prometheus_endpoint::register(
+		collators_owned_slots: prometheus_endpoint::register(
 			IntCounterVec::new(
-				Opts::new("pc_collators_missing_slots", "Missed or short Aura slots blamed on their collators"),
-				&["parachain_id", "collator", "kind"],
+				Opts::new("pc_collators_owned_slots", "Closed Aura slots of a collator, with or without a finding"),
+				&["parachain_id", "collator"],
+			)?,
+			registry,
+		)?,
+		collators_missing_blocks: prometheus_endpoint::register(
+			IntCounterVec::new(
+				Opts::new(
+					"pc_collators_missing_blocks",
+					"Expected minus built blocks over the Aura slots of a collator with a finding",
+				),
+				&["parachain_id", "collator"],
 			)?,
 			registry,
 		)?,

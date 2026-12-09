@@ -14,52 +14,70 @@
 // You should have received a copy of the GNU General Public License
 // along with polkadot-introspector.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Finds missed and short Aura slots of a parachain from the head data of included candidates.
+//! Tracks the Aura slots of a parachain and reports the slots with no blocks or too few blocks,
+//! with the owner of each slot. It never names the cause.
 //!
-//! Findings are blamed on the collator unless the relay chain or a para stall explains them. The
-//! collator is named via the parachain RPC, if given.
+//! One task per parachain processes every block in order. It gets the head data of backed and
+//! included candidates from the tracer and fetches the blocks between included heads from a node of
+//! the parachain, so a candidate with several blocks counts each of them.
 
-use log::warn;
+use crate::prometheus::PrometheusMetrics;
+use crossterm::style::Stylize;
+use itertools::Itertools;
+use log::{error, info, warn};
 use polkadot_introspector_essentials::{
 	api::{
-		api_client::ApiClientMode,
-		decode::decode_aura_head,
-		executor::{RequestExecutor, RequestExecutorError},
+		api_client::{ApiClientMode, ClientError, OnlineApiClient, build_online_client},
+		decode::{aura_slot, decode_aura_head, has_aura_authorities_change, has_runtime_upgrade},
 	},
 	chain_events::SubxtCandidateEventType,
-	types::{AccountId32, H256, Slot, Timestamp},
-	utils::RetryOptions,
+	types::{AccountId32, H256, Header, Slot, hash_of},
 };
 use std::{
-	collections::{BTreeMap, BTreeSet, VecDeque},
+	collections::{BTreeMap, BTreeSet},
 	fmt,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::Duration,
 };
-use tokio::{sync::broadcast, task::JoinHandle};
+use tokio::{
+	sync::{broadcast, mpsc},
+	task::JoinHandle,
+};
 
-/// Time limit for naming collators per relay block.
-const COLLATOR_BUDGET: Duration = Duration::from_secs(3);
-/// Relay blocks to wait after a parachain RPC failure. Doubles with each failure in a row.
-const RPC_COOLDOWN_BLOCKS: u64 = 10;
-/// Max number of doublings: 640 relay blocks, about an hour.
-const RPC_COOLDOWN_MAX_DOUBLINGS: u32 = 6;
-/// Slots kept behind the last included one. A larger jump restarts tracking.
-const SLOT_HISTORY: u64 = 1024;
-/// Missed or short slots in a row that count as a para stall.
-const STALL_SLOTS: u64 = 3;
-/// Relay slots before a session change whose para slots are excused.
-const SESSION_CHANGE_RELAY_SLOTS: u64 = 4;
-/// Number of recent slots used to estimate blocks per slot.
-const BLOCKS_PER_SLOT_WINDOW: usize = 32;
-/// Slots needed before short slots are reported.
-const BLOCKS_PER_SLOT_MIN_SAMPLES: usize = 8;
+/// Capacity of the queue of heads from the tracer to the task, in relay blocks.
+const QUEUE_CAPACITY: usize = 128;
+/// First delay before a failed request is retried. It doubles with each failure up to `MAX_RETRY_DELAY`.
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Retries a failed request with a growing delay. Pruned state and missing APIs are returned.
+macro_rules! retry {
+	($what:expr, $read:expr) => {{
+		let mut delay = FIRST_RETRY_DELAY;
+		loop {
+			match $read.await {
+				Err(NodeError::Other(e)) => {
+					warn!("cannot read {} from the parachain node, retrying in {:?}: {}", $what, delay, e);
+					tokio::time::sleep(delay).await;
+					delay = (delay * 2).min(MAX_RETRY_DELAY);
+				},
+				result => break result,
+			}
+		}
+	}};
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MissedSlotKind {
 	/// No block of the slot was included.
 	Missed,
-	/// Fewer blocks of the slot were included than usual.
+	/// Fewer blocks of the slot were included than expected.
 	Short,
+	/// A block of the slot was backed and never included.
+	Dropped,
 }
 
 impl fmt::Display for MissedSlotKind {
@@ -67,384 +85,616 @@ impl fmt::Display for MissedSlotKind {
 		f.write_str(match self {
 			MissedSlotKind::Missed => "missed",
 			MissedSlotKind::Short => "short",
+			MissedSlotKind::Dropped => "dropped",
 		})
 	}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MissCause {
-	/// Nothing else explains it, so the slot's collator is blamed.
-	Collator,
-	/// The relay chain missed a slot, changed the session or timed out a candidate.
-	Relay,
-	/// The para missed several slots in a row.
-	Stall,
-}
-
-impl fmt::Display for MissCause {
-	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-		f.write_str(match self {
-			MissCause::Collator => "collator",
-			MissCause::Relay => "relay",
-			MissCause::Stall => "stall",
-		})
-	}
-}
-
+/// An Aura slot that a block of a later slot closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MissedAuraSlot {
+pub struct ClosedSlot {
 	pub slot: Slot,
-	pub kind: MissedSlotKind,
+	/// The session validator at position `slot % list length`.
+	pub owner: AccountId32,
 	/// Included blocks of the slot.
-	pub blocks: u32,
-	/// Blocks the para usually builds per slot, if known.
-	pub expected: Option<u32>,
-	pub cause: MissCause,
-	/// SS58 address of the owner of the slot's Aura key, or of the key if it has no owner. Only set
-	/// for slots blamed on the collator when a parachain endpoint is given.
-	pub collator: Option<String>,
+	pub built: u32,
+	pub expected: u32,
+	/// Set when the slot has fewer blocks than expected.
+	pub kind: Option<MissedSlotKind>,
 }
 
-/// A finding and the parachain block whose state holds the slot's author.
-type Finding = (MissedAuraSlot, H256);
-
-/// An included parachain block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Included {
-	slot: Slot,
-	number: u32,
-	hash: H256,
+impl ClosedSlot {
+	pub fn missing_blocks(&self) -> u32 {
+		self.expected.saturating_sub(self.built)
+	}
 }
 
-/// Per-para state to find missed Aura slots.
-#[derive(Default)]
-pub struct AuraSlotTracker {
-	/// The included block with the highest number.
-	last: Option<Included>,
-	/// Number and hash of the last included block before the slot of `last`.
-	base: Option<(u32, H256)>,
-	/// Slots that have a backed, included or timed-out block.
-	authored: BTreeSet<Slot>,
-	/// Slots whose findings are caused by the relay chain.
-	excused: BTreeSet<Slot>,
-	/// A candidate timed out since the last included block.
-	timed_out: bool,
-	/// Block counts of recently settled slots.
-	blocks_per_slot: VecDeque<u32>,
-	/// Short slots in a row.
-	short_run: u64,
-	/// Highest relay slot seen.
-	last_relay_slot: Option<Slot>,
-	/// Relay chain slot duration, derived from block timestamp and slot.
-	relay_slot_ms: Option<u64>,
-	/// Parachain Aura slot duration, derived from head data.
-	slot_duration_ms: Option<u64>,
-	/// Parachain RPC used to name collators.
-	rpc: Option<CollatorRpc>,
+/// Errors of the parachain node that the tracking handles. Any other error is retried.
+#[derive(Debug)]
+pub(crate) enum NodeError {
+	/// The node has pruned the state of the block.
+	Pruned(String),
+	/// The runtime has no such API.
+	NoApi(String),
+	/// Anything else, e.g. a broken connection.
+	Other(String),
 }
 
-/// Reads Aura authorities and their owners from a parachain node. A slow or failing node delays the
-/// tracer by at most `COLLATOR_BUDGET` per relay block and is skipped for a while after a failure.
-struct CollatorRpc {
+impl fmt::Display for NodeError {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self {
+			NodeError::Pruned(e) | NodeError::NoApi(e) | NodeError::Other(e) => f.write_str(e),
+		}
+	}
+}
+
+/// Reads of the tracking from a parachain node.
+pub(crate) trait ParaNode {
+	async fn header(&mut self, hash: H256) -> Result<Option<Header>, NodeError>;
+	/// `Session::Validators`: the collators, in the order of the Aura authorities.
+	async fn validators(&mut self, at: H256) -> Result<Vec<AccountId32>, NodeError>;
+	/// Aura slot duration in ms.
+	async fn slot_duration(&mut self, at: H256) -> Result<u64, NodeError>;
+	/// Target blocks per relay chain slot.
+	async fn target_block_rate(&mut self, at: H256) -> Result<u32, NodeError>;
+}
+
+/// A parachain node over its own RPC connection, so a failing node cannot stop the tracer. A broken
+/// connection is set up again at the next request.
+pub(crate) struct RpcNode {
 	url: String,
-	retry: RetryOptions,
-	ss58_prefix: u16,
-	/// Separate executor, so a failing parachain node can't stop the tracer.
-	executor: Option<RequestExecutor>,
-	/// Connection being set up in the background.
-	connecting: Option<JoinHandle<Result<RequestExecutor, RequestExecutorError>>>,
-	/// Authorities and the parachain block they were read at.
-	authorities: Option<(H256, Vec<[u8; 32]>)>,
-	/// Failures in a row.
-	failures: u32,
-	/// Relay blocks left before the node is asked again. Counted in blocks so it works in historical
-	/// mode.
-	cooldown: u64,
+	client: Option<OnlineApiClient>,
 }
 
-impl CollatorRpc {
-	fn new(url: String, retry: RetryOptions, ss58_prefix: u16) -> Self {
-		Self { url, retry, ss58_prefix, executor: None, connecting: None, authorities: None, failures: 0, cooldown: 0 }
+impl RpcNode {
+	pub(crate) fn new(url: String) -> Self {
+		Self { url, client: None }
 	}
 
-	/// Names the collators of findings blamed on them. Called once per relay block.
-	async fn name(&mut self, findings: &mut [Finding]) {
-		if self.cooldown > 0 {
-			self.cooldown -= 1;
-			return
+	async fn client(&mut self) -> Result<&OnlineApiClient, NodeError> {
+		if self.client.is_none() {
+			let client = build_online_client(&self.url, ApiClientMode::RPC)
+				.await
+				.map_err(NodeError::Other)?;
+			self.client = Some(client);
 		}
-		if !self.connect().await {
-			return
-		}
-		let deadline = tokio::time::Instant::now() + COLLATOR_BUDGET;
-		for (missed, at) in findings.iter_mut().filter(|(missed, _)| missed.cause == MissCause::Collator) {
-			match tokio::time::timeout_at(deadline, self.collator(missed.slot, *at)).await {
-				Ok(Ok(collator)) => {
-					missed.collator = collator;
-					self.failures = 0;
-				},
-				Ok(Err(e)) => return self.fail(format!("{:?}", e)).await,
-				Err(_) => return self.fail("timed out".to_string()).await,
-			}
-		}
+		Ok(self.client.as_ref().expect("set above; qed"))
 	}
 
-	/// Returns whether the executor is ready, starting a background connection if not.
-	async fn connect(&mut self) -> bool {
-		if self.executor.is_some() {
-			return true
+	/// Sorts out the node errors by their message: Substrate has no error codes for them.
+	fn error(&mut self, e: ClientError) -> NodeError {
+		let message = e.to_string();
+		if message.contains("State already discarded") {
+			NodeError::Pruned(message)
+		} else if message.contains("Exported method") && message.contains("is not found") {
+			NodeError::NoApi(message)
+		} else {
+			// Set up the connection again in case it broke
+			self.client = None;
+			NodeError::Other(message)
 		}
-		let Some(connecting) = self.connecting.take_if(|connecting| connecting.is_finished()) else {
-			if self.connecting.is_none() {
-				let (url, retry) = (self.url.clone(), self.retry.clone());
-				self.connecting = Some(tokio::spawn(async move {
-					// Nobody listens: a failing parachain node must not shut down the tracer
-					let (shutdown_tx, _) = broadcast::channel(1);
-					RequestExecutor::build(url, ApiClientMode::RPC, &retry, &shutdown_tx).await
-				}));
-			}
-			return false
-		};
-		match connecting.await {
-			Ok(Ok(executor)) => self.executor = Some(executor),
-			Ok(Err(e)) => self.fail(format!("cannot connect: {:?}", e)).await,
-			Err(e) => self.fail(format!("cannot connect: {:?}", e)).await,
-		}
-		self.executor.is_some()
-	}
-
-	async fn collator(&mut self, slot: Slot, at: H256) -> color_eyre::Result<Option<String>> {
-		let executor = self.executor.as_mut().expect("connected by the caller; qed");
-		if self.authorities.as_ref().is_none_or(|(hash, _)| *hash != at) {
-			self.authorities = Some((at, executor.get_aura_authorities(&self.url, at).await?));
-		}
-		let authorities = &self.authorities.as_ref().expect("read above; qed").1;
-		let Some(key) = aura_author(slot, authorities).copied() else { return Ok(None) };
-		let owner = executor.get_session_key_owner(&self.url, at, *b"aura", key).await?;
-		Ok(Some(owner.unwrap_or(AccountId32(key)).to_ss58(self.ss58_prefix)))
-	}
-
-	/// Drops the connection and backs off.
-	async fn fail(&mut self, error: String) {
-		self.failures += 1;
-		self.cooldown = RPC_COOLDOWN_BLOCKS << (self.failures - 1).min(RPC_COOLDOWN_MAX_DOUBLINGS);
-		warn!("cannot name collators from {}: {}; not asking it for {} relay blocks", self.url, error, self.cooldown);
-		if let Some(mut executor) = self.executor.take() {
-			// Close explicitly so a still-running backend doesn't log an error
-			let _ = tokio::time::timeout(Duration::from_secs(1), executor.close()).await;
-		}
-		self.authorities = None;
 	}
 }
 
-impl AuraSlotTracker {
-	pub fn with_rpc(url: String, retry: RetryOptions, ss58_prefix: u16) -> Self {
-		Self { rpc: Some(CollatorRpc::new(url, retry, ss58_prefix)), ..Default::default() }
+impl ParaNode for RpcNode {
+	async fn header(&mut self, hash: H256) -> Result<Option<Header>, NodeError> {
+		let result = self.client().await?.get_head(Some(hash)).await;
+		result.map_err(|e| self.error(e))
 	}
 
-	/// Processes the candidate heads of one relay block. `new_session` is set when a relay session
-	/// change happened since the previous block.
-	pub async fn process(
-		&mut self,
-		heads: &[(SubxtCandidateEventType, Vec<u8>)],
-		relay_ts: Timestamp,
-		relay_slot: Option<Slot>,
-		new_session: bool,
-	) -> Vec<MissedAuraSlot> {
-		let mut findings = self.find_missed(heads, relay_ts, relay_slot, new_session);
-		if let Some(rpc) = self.rpc.as_mut() {
-			rpc.name(&mut findings).await;
-		}
-		findings.into_iter().map(|(missed, _)| missed).collect()
+	async fn validators(&mut self, at: H256) -> Result<Vec<AccountId32>, NodeError> {
+		let result = self.client().await?.get_session_validators(at).await;
+		Ok(result.map_err(|e| self.error(e))?.unwrap_or_default())
 	}
 
-	fn find_missed(
-		&mut self,
-		heads: &[(SubxtCandidateEventType, Vec<u8>)],
-		relay_ts: Timestamp,
-		relay_slot: Option<Slot>,
-		new_session: bool,
-	) -> Vec<Finding> {
-		if let Some(relay_slot) = relay_slot.filter(|slot| *slot > 0) {
-			// BABE slot = timestamp / duration; rounding absorbs small differences
-			self.relay_slot_ms = Some((relay_ts + relay_slot / 2) / relay_slot)
-				.filter(|ms| *ms > 0)
-				.or(self.relay_slot_ms);
+	async fn slot_duration(&mut self, at: H256) -> Result<u64, NodeError> {
+		let result = self.client().await?.get_aura_slot_duration(at).await;
+		result.map_err(|e| self.error(e))
+	}
+
+	async fn target_block_rate(&mut self, at: H256) -> Result<u32, NodeError> {
+		let result = self.client().await?.get_target_block_rate(at).await;
+		result.map_err(|e| self.error(e))
+	}
+}
+
+/// Why the tracking of a parachain stops for the run.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Stop(String);
+
+impl fmt::Display for Stop {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+/// Runtime values of the parachain the expected block count comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Params {
+	slot_duration_ms: u64,
+	/// `None` for a runtime without the `TargetBlockRate` API.
+	target_block_rate: Option<u32>,
+}
+
+/// The slot of the last processed block.
+#[derive(Debug)]
+struct OpenSlot {
+	slot: Slot,
+	/// Unset for the open slot at start or restart, which gives no finding and no owner count.
+	counted: bool,
+	owner: Option<AccountId32>,
+	/// Hashes of the included blocks of the slot.
+	blocks: BTreeSet<H256>,
+}
+
+/// Counts the blocks of each Aura slot of a parachain.
+pub(crate) struct SlotTracker<N> {
+	node: N,
+	relay_slot_ms: u64,
+	/// Set once the endpoint check at start passed.
+	checked: bool,
+	params: Option<Params>,
+	/// Session validators that own the slots of the next block.
+	owners: Vec<AccountId32>,
+	/// Session validators read after an Aura authorities change, applied from the next block.
+	next_owners: Option<Vec<AccountId32>>,
+	/// Number and hash of the last processed block. `None` until tracking starts or after a restart.
+	last: Option<(u32, H256)>,
+	open: Option<OpenSlot>,
+	/// Hashes of backed blocks by slot, for the slots not closed yet.
+	backed: BTreeMap<Slot, BTreeSet<H256>>,
+	/// Slots closed since the last call to `take_closed`.
+	closed: Vec<ClosedSlot>,
+}
+
+impl<N: ParaNode> SlotTracker<N> {
+	pub(crate) fn new(node: N, relay_slot_ms: u64) -> Self {
+		Self {
+			node,
+			relay_slot_ms,
+			checked: false,
+			params: None,
+			owners: Vec::new(),
+			next_owners: None,
+			last: None,
+			open: None,
+			backed: BTreeMap::new(),
+			closed: Vec::new(),
 		}
+	}
+
+	pub(crate) fn take_closed(&mut self) -> Vec<ClosedSlot> {
+		std::mem::take(&mut self.closed)
+	}
+
+	/// Blocks per slot: `TargetBlockRate × Aura slot duration / relay slot duration`, or one for a
+	/// runtime without the API.
+	fn expected(&self) -> u32 {
+		let Some(params) = self.params else { return 1 };
+		params.target_block_rate.map_or(1, |rate| {
+			(u64::from(rate) * params.slot_duration_ms / self.relay_slot_ms.max(1))
+				.try_into()
+				.unwrap_or(u32::MAX)
+		})
+	}
+
+	fn owner(&self, slot: Slot) -> Option<AccountId32> {
+		(!self.owners.is_empty()).then(|| self.owners[(slot % self.owners.len() as u64) as usize])
+	}
+
+	/// Restarts tracking from the next included block.
+	pub(crate) fn restart(&mut self, reason: &str) {
+		if self.last.is_some() {
+			info!("restarting Aura slot tracking: {}", reason);
+		}
+		self.last = None;
+		self.open = None;
+		self.backed.clear();
+	}
+
+	/// Processes the candidate heads of one relay block.
+	pub(crate) async fn process(&mut self, heads: &[(SubxtCandidateEventType, Vec<u8>)]) -> Result<(), Stop> {
 		let mut included = Vec::new();
 		for (event_type, head) in heads {
 			// Paras with custom head data are skipped
-			let Some((hash, number, slot)) = decode_aura_head(head) else { continue };
-			self.authored.insert(slot);
-			// Re-derived on every head in case a runtime upgrade changes it
-			self.slot_duration_ms = derive_slot_duration(relay_ts, slot).or(self.slot_duration_ms);
+			let Some((header, slot)) = decode_aura_head(head) else { continue };
 			match event_type {
-				SubxtCandidateEventType::Included => included.push(Included { slot, number, hash }),
-				// Ignore it if a later block was already included, e.g. when a fork re-sends it
-				SubxtCandidateEventType::TimedOut =>
-					if self.last.is_none_or(|last| number > last.number) {
-						self.timed_out = true
+				SubxtCandidateEventType::Backed =>
+					if self.last.is_none_or(|(number, _)| header.number > number) {
+						self.backed.entry(slot).or_default().insert(hash_of(&header));
 					},
-				SubxtCandidateEventType::Backed => {},
+				SubxtCandidateEventType::Included => included.push(header),
+				SubxtCandidateEventType::TimedOut => {},
 			}
 		}
+		included.sort_by_key(|header| header.number);
+		for header in included {
+			self.on_included(header).await?;
+		}
+		Ok(())
+	}
 
-		if let Some(relay_slot) = relay_slot {
-			if let Some(last_relay_slot) = self.last_relay_slot &&
-				relay_slot > last_relay_slot.saturating_add(1) &&
-				relay_slot - last_relay_slot <= SLOT_HISTORY
-			{
-				self.excuse_relay_slots(last_relay_slot + 1, relay_slot - 1);
-			}
-			if new_session {
-				self.excuse_relay_slots(relay_slot.saturating_sub(SESSION_CHANGE_RELAY_SLOTS), relay_slot);
-			}
-			self.last_relay_slot = Some(self.last_relay_slot.map_or(relay_slot, |last| last.max(relay_slot)));
+	async fn on_included(&mut self, head: Header) -> Result<(), Stop> {
+		let Some((last_number, last_hash)) = self.last else { return self.start(head).await };
+		if head.number <= last_number {
+			// Already processed, e.g. re-sent by a relay fork
+			return Ok(())
 		}
 
-		// Duplicates from relay forks are skipped below
-		included.sort_by_key(|head| head.number);
-		let mut missed = Vec::new();
-		for head in included {
-			let Some(last) = self.last else {
-				self.last = Some(head);
-				continue
+		// A candidate can carry several blocks: fetch them back to the last processed one
+		let mut chain = vec![head];
+		loop {
+			let oldest = chain.last().expect("not empty; qed");
+			if oldest.number == last_number + 1 {
+				break
+			}
+			let (parent, number) = (oldest.parent_hash, oldest.number - 1);
+			match retry!("header", self.node.header(parent)) {
+				Ok(Some(header)) if header.number == number => chain.push(header),
+				Ok(_) | Err(NodeError::Pruned(_)) => break,
+				Err(e) => return Err(Stop(format!("cannot read header {parent:?}: {e}"))),
+			}
+		}
+		let oldest = chain.last().expect("not empty; qed");
+		if oldest.number != last_number + 1 || oldest.parent_hash != last_hash {
+			self.restart("the parent hashes do not reach the last processed block");
+			return self.start(chain.swap_remove(0)).await
+		}
+
+		let head = chain[0].clone();
+		for header in chain.into_iter().rev() {
+			if !self.on_block(header).await? {
+				// Restart from the included block
+				return self.start(head).await
+			}
+		}
+		Ok(())
+	}
+
+	/// Starts tracking from an included block. The first start checks the endpoint: any failure
+	/// stops tracking. Later starts retry, and skip the block if the node pruned its state.
+	async fn start(&mut self, head: Header) -> Result<(), Stop> {
+		let hash = hash_of(&head);
+		let Some(slot) = aura_slot(&head) else { return Ok(()) };
+		if !self.checked {
+			match self.node.header(hash).await {
+				Ok(Some(_)) => {},
+				Ok(None) => return Err(Stop(format!("the node has no block {hash:?}: not a node of this parachain?"))),
+				Err(e) => return Err(Stop(format!("cannot read block {hash:?}: {e}"))),
+			}
+		}
+		let read = if self.checked { self.read_state(hash).await } else { self.read_state_once(hash).await };
+		let (params, owners) = match read {
+			Ok(read) => read,
+			Err(NodeError::Pruned(e)) if self.checked => {
+				warn!("cannot start Aura slot tracking at {hash:?}, trying the next block: {e}");
+				return Ok(())
+			},
+			Err(e) => return Err(Stop(format!("cannot start at {hash:?}: {e}"))),
+		};
+		if owners.is_empty() {
+			return Err(Stop(format!("no session validators at {hash:?}")))
+		}
+		self.checked = true;
+		self.params = Some(params);
+		self.owners = owners;
+		self.next_owners = None;
+		self.last = Some((head.number, hash));
+		self.open = Some(OpenSlot { slot, counted: false, owner: None, blocks: BTreeSet::from([hash]) });
+		self.backed = self.backed.split_off(&slot);
+		Ok(())
+	}
+
+	/// Counts a block that follows the last processed one. Returns `false` if tracking restarted.
+	async fn on_block(&mut self, header: Header) -> Result<bool, Stop> {
+		let hash = hash_of(&header);
+		let Some(slot) = aura_slot(&header) else {
+			self.restart("a block without an Aura slot");
+			return Ok(false)
+		};
+		// The old set built the block with the change, the new one builds the blocks after it
+		if let Some(owners) = self.next_owners.take() {
+			self.owners = owners;
+		}
+		match self.open.take() {
+			Some(mut open) if slot == open.slot => {
+				open.blocks.insert(hash);
+				self.open = Some(open);
+			},
+			Some(open) if slot > open.slot => {
+				let from = open.slot + 1;
+				self.close(open);
+				for empty in from..slot {
+					self.close_empty(empty);
+				}
+				self.backed = self.backed.split_off(&slot);
+				let owner = self.owner(slot);
+				self.open = Some(OpenSlot { slot, counted: true, owner, blocks: BTreeSet::from([hash]) });
+			},
+			_ => {
+				self.restart("the Aura slot went back");
+				return Ok(false)
+			},
+		}
+		self.last = Some((header.number, hash));
+
+		if has_runtime_upgrade(&header) {
+			let params = match self.read_params(hash).await {
+				Ok(params) => params,
+				Err(NodeError::Pruned(_)) => {
+					self.restart("the node has pruned the state after a runtime upgrade");
+					return Ok(false)
+				},
+				Err(e) => return Err(Stop(format!("cannot read the runtime values at {hash:?}: {e}"))),
 			};
-			if head.number <= last.number {
-				// Already seen, e.g. on another fork
-				continue
+			let old = self.params.replace(params);
+			if old.is_some_and(|old| old.slot_duration_ms != params.slot_duration_ms) {
+				self.restart("the Aura slot duration changed");
+				return Ok(false)
 			}
-			if head.slot.abs_diff(last.slot) > SLOT_HISTORY {
-				// A changed slot duration, a long stall or a bogus slot: restart from this block
-				warn!("Aura slot jumped from {} to {}, not reporting the gap", last.slot, head.slot);
-				self.restart(head);
-				continue
-			}
-			if head.slot <= last.slot {
-				// Same slot: another block of it. A lower slot is invalid and ignored
-				if head.slot == last.slot {
-					self.last = Some(head);
-				}
-				continue
-			}
-			if std::mem::take(&mut self.timed_out) {
-				// The relay chain dropped a candidate, so the slots until this block are excused
-				for slot in last.slot..=head.slot {
-					self.excused.insert(slot);
-				}
-			}
-			missed.extend(self.settle(last));
-			// Slots that were backed but not included split the gap into separate runs
-			let gap: Vec<_> = (last.slot + 1..head.slot)
-				.filter(|slot| !self.authored.contains(slot))
-				.collect();
-			let expected = self.expected_blocks();
-			for run in gap.chunk_by(|a, b| a + 1 == *b) {
-				for &slot in run {
-					let cause = if self.excused.contains(&slot) {
-						MissCause::Relay
-					} else if run.len() as u64 >= STALL_SLOTS {
-						MissCause::Stall
-					} else {
-						MissCause::Collator
-					};
-					let kind = MissedSlotKind::Missed;
-					missed.push((MissedAuraSlot { slot, kind, blocks: 0, expected, cause, collator: None }, last.hash));
-				}
-			}
-			self.base = Some((last.number, last.hash));
-			self.last = Some(head);
 		}
-
-		if let Some(last) = self.last {
-			let keep_from = last.slot.saturating_sub(SLOT_HISTORY);
-			self.authored = self.authored.split_off(&keep_from);
-			self.excused = self.excused.split_off(&keep_from);
+		if has_aura_authorities_change(&header) {
+			match retry!("session validators", self.node.validators(hash)) {
+				Ok(owners) if !owners.is_empty() => self.next_owners = Some(owners),
+				Ok(_) => return Err(Stop(format!("no session validators at {hash:?}"))),
+				Err(NodeError::Pruned(_)) => {
+					self.restart("the node has pruned the state with the collator list");
+					return Ok(false)
+				},
+				Err(e) => return Err(Stop(format!("cannot read the session validators at {hash:?}: {e}"))),
+			}
 		}
-		missed
+		Ok(true)
 	}
 
-	/// Counts the blocks in the slot of `last`, now that a later slot has a block.
-	fn settle(&mut self, last: Included) -> Option<Finding> {
-		// Nothing to count from for the first slot
-		let (base_number, base_hash) = self.base?;
-		let blocks = last.number - base_number;
-		let expected = self.expected_blocks();
-		if self.blocks_per_slot.len() == BLOCKS_PER_SLOT_WINDOW {
-			self.blocks_per_slot.pop_front();
-		}
-		self.blocks_per_slot.push_back(blocks);
-		let Some(expected) = expected.filter(|expected| blocks < *expected) else {
-			self.short_run = 0;
-			return None
-		};
-		self.short_run += 1;
-		let cause = if self.excused.contains(&last.slot) {
-			MissCause::Relay
-		} else if self.short_run >= STALL_SLOTS {
-			MissCause::Stall
+	fn close(&mut self, open: OpenSlot) {
+		let (true, Some(owner)) = (open.counted, open.owner) else { return };
+		let built = open.blocks.len() as u32;
+		let expected = self.expected();
+		let kind = if built >= expected {
+			None
+		} else if self
+			.backed
+			.get(&open.slot)
+			.is_some_and(|backed| backed.iter().any(|hash| !open.blocks.contains(hash)))
+		{
+			Some(MissedSlotKind::Dropped)
+		} else if built == 0 {
+			Some(MissedSlotKind::Missed)
 		} else {
-			MissCause::Collator
+			Some(MissedSlotKind::Short)
 		};
-		let missed = MissedAuraSlot {
-			slot: last.slot,
-			kind: MissedSlotKind::Short,
-			blocks,
-			expected: Some(expected),
-			cause,
-			collator: None,
+		self.closed.push(ClosedSlot { slot: open.slot, owner, built, expected, kind });
+	}
+
+	fn close_empty(&mut self, slot: Slot) {
+		let Some(owner) = self.owner(slot) else { return };
+		let expected = self.expected();
+		let kind = if expected == 0 {
+			None
+		} else if self.backed.contains_key(&slot) {
+			Some(MissedSlotKind::Dropped)
+		} else {
+			Some(MissedSlotKind::Missed)
 		};
-		Some((missed, base_hash))
+		self.closed.push(ClosedSlot { slot, owner, built: 0, expected, kind });
 	}
 
-	/// Usual blocks per slot: the most common recent count (larger wins a tie), if it covers at least
-	/// half of the samples.
-	fn expected_blocks(&self) -> Option<u32> {
-		if self.blocks_per_slot.len() < BLOCKS_PER_SLOT_MIN_SAMPLES {
-			return None
-		}
-		let mut counts = BTreeMap::new();
-		for blocks in &self.blocks_per_slot {
-			*counts.entry(*blocks).or_insert(0usize) += 1;
-		}
-		let (blocks, count) = counts.into_iter().max_by_key(|(blocks, count)| (*count, *blocks))?;
-		(count * 2 >= self.blocks_per_slot.len()).then_some(blocks)
+	async fn read_params(&mut self, at: H256) -> Result<Params, NodeError> {
+		let slot_duration_ms = retry!("Aura slot duration", self.node.slot_duration(at))?;
+		let target_block_rate = match retry!("target block rate", self.node.target_block_rate(at)) {
+			Ok(rate) => Some(rate),
+			Err(NodeError::NoApi(_)) => None,
+			Err(e) => return Err(e),
+		};
+		Ok(Params { slot_duration_ms, target_block_rate })
 	}
 
-	/// Excuses the para slots that overlap relay slots `first..=last`.
-	fn excuse_relay_slots(&mut self, first: Slot, last: Slot) {
-		let (Some(relay_slot_ms), Some(slot_duration_ms)) = (self.relay_slot_ms, self.slot_duration_ms) else { return };
-		let from = first.saturating_mul(relay_slot_ms) / slot_duration_ms;
-		let to = last.saturating_add(1).saturating_mul(relay_slot_ms).saturating_sub(1) / slot_duration_ms;
-		// Bounded even when nothing has been included yet
-		let limit = self.last.map_or(from, |last| last.slot).saturating_add(SLOT_HISTORY);
-		for slot in from..=to.min(limit) {
-			self.excused.insert(slot);
-		}
+	async fn read_state(&mut self, at: H256) -> Result<(Params, Vec<AccountId32>), NodeError> {
+		let params = self.read_params(at).await?;
+		let owners = retry!("session validators", self.node.validators(at))?;
+		Ok((params, owners))
 	}
 
-	fn restart(&mut self, head: Included) {
-		self.last = Some(head);
-		self.base = None;
-		self.excused.clear();
-		self.timed_out = false;
-		self.blocks_per_slot.clear();
-		self.short_run = 0;
+	/// Reads the state at start without retries.
+	async fn read_state_once(&mut self, at: H256) -> Result<(Params, Vec<AccountId32>), NodeError> {
+		let slot_duration_ms = self.node.slot_duration(at).await?;
+		let target_block_rate = match self.node.target_block_rate(at).await {
+			Ok(rate) => Some(rate),
+			Err(NodeError::NoApi(_)) => None,
+			Err(e) => return Err(e),
+		};
+		let owners = self.node.validators(at).await?;
+		Ok((Params { slot_duration_ms, target_block_rate }, owners))
 	}
 }
 
-/// Aura rule: the author of slot `N` is `authorities[N % authorities.len()]`.
-fn aura_author(slot: Slot, authorities: &[[u8; 32]]) -> Option<&[u8; 32]> {
-	if authorities.is_empty() { None } else { authorities.get((slot % authorities.len() as u64) as usize) }
+/// What reaches the task through the queue.
+pub(crate) enum SlotMessage {
+	/// Head data of the candidate events of the parachain in one relay block.
+	Heads(Vec<(SubxtCandidateEventType, Vec<u8>)>),
+	/// A relay session changed.
+	SessionChange,
 }
 
-/// Derives the parachain slot duration in ms from a relay timestamp and an Aura slot of about the
-/// same time. Rounding absorbs the few relay slots between them.
-fn derive_slot_duration(relay_ts: Timestamp, para_slot: Slot) -> Option<u64> {
-	if para_slot == 0 {
-		return None
+/// The tracer side of the task of one parachain.
+pub(crate) struct CollatorSlots {
+	tx: mpsc::Sender<SlotMessage>,
+	/// Set when the live tracer found the queue full.
+	overflow: Arc<AtomicBool>,
+	/// The historical tracer waits for room in the queue; the live one drops the queued heads.
+	wait_when_full: bool,
+	task: JoinHandle<CollatorSummary>,
+}
+
+impl CollatorSlots {
+	pub(crate) fn spawn(
+		para_id: u32,
+		url: String,
+		relay_slot_ms: u64,
+		wait_when_full: bool,
+		is_cli: bool,
+		metrics: impl PrometheusMetrics + Send + 'static,
+		shutdown_rx: broadcast::Receiver<()>,
+	) -> Self {
+		let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+		let overflow = Arc::new(AtomicBool::new(false));
+		let tracker = SlotTracker::new(RpcNode::new(url), relay_slot_ms);
+		let task = tokio::spawn(run(tracker, rx, overflow.clone(), para_id, is_cli, metrics, shutdown_rx));
+		Self { tx, overflow, wait_when_full, task }
 	}
-	Some((relay_ts + para_slot / 2) / para_slot).filter(|ms| *ms > 0)
+
+	pub(crate) async fn send(&self, message: SlotMessage) {
+		// Nothing to do if the task stopped
+		if self.wait_when_full {
+			let _ = self.tx.send(message).await;
+		} else if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(message) {
+			self.overflow.store(true, Ordering::Relaxed);
+		}
+	}
+
+	/// Lets the task process the queued heads and returns its summary.
+	pub(crate) async fn finish(self) -> Option<CollatorSummary> {
+		drop(self.tx);
+		self.task.await.ok()
+	}
+}
+
+async fn run<N: ParaNode>(
+	mut tracker: SlotTracker<N>,
+	mut rx: mpsc::Receiver<SlotMessage>,
+	overflow: Arc<AtomicBool>,
+	para_id: u32,
+	is_cli: bool,
+	metrics: impl PrometheusMetrics,
+	mut shutdown_rx: broadcast::Receiver<()>,
+) -> CollatorSummary {
+	let mut summary = CollatorSummary::default();
+	loop {
+		let message = tokio::select! {
+			message = rx.recv() => message,
+			_ = shutdown_rx.recv() => None,
+		};
+		let Some(message) = message else { break };
+		if overflow.swap(false, Ordering::Relaxed) {
+			while rx.try_recv().is_ok() {}
+			tracker.restart("the queue of heads overflowed");
+			continue
+		}
+		let result = match message {
+			SlotMessage::Heads(heads) => tokio::select! {
+				result = tracker.process(&heads) => result,
+				_ = shutdown_rx.recv() => break,
+			},
+			SlotMessage::SessionChange => {
+				tracker.restart("a relay session change");
+				Ok(())
+			},
+		};
+		let closed = tracker.take_closed();
+		for slot in &closed {
+			metrics.on_collator_slot(slot, para_id);
+			summary.add(slot);
+		}
+		if is_cli {
+			for line in finding_lines(para_id, &closed) {
+				println!("{}", line);
+			}
+		}
+		if let Err(stop) = result {
+			error!("Aura slot tracking of parachain {} stops for this run: {}", para_id, stop);
+			break
+		}
+	}
+	summary
+}
+
+/// One line per finding; a run of empty slots of one kind makes one line.
+fn finding_lines(para_id: u32, closed: &[ClosedSlot]) -> Vec<String> {
+	let findings: Vec<_> = closed.iter().filter(|slot| slot.kind.is_some()).collect();
+	findings
+		.chunk_by(|a, b| a.built == 0 && b.built == 0 && a.kind == b.kind && a.slot + 1 == b.slot)
+		.map(|run| {
+			let (first, last) = (run[0], run[run.len() - 1]);
+			let kind = first.kind.expect("filtered above; qed").to_string().to_uppercase();
+			if run.len() == 1 {
+				format!(
+					"Parachain {}: {} slot {}, {}/{} blocks, collator {}",
+					para_id,
+					format!("{} AURA", kind).bold().red(),
+					first.slot,
+					first.built,
+					first.expected,
+					first.owner
+				)
+			} else {
+				format!(
+					"Parachain {}: {} slots {}-{} ({} slots), 0/{} blocks each, collators {}",
+					para_id,
+					format!("{} AURA", kind).bold().red(),
+					first.slot,
+					last.slot,
+					run.len(),
+					first.expected,
+					run.iter().map(|slot| slot.owner).unique().join(", ")
+				)
+			}
+		})
+		.collect()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CollatorCounts {
+	owned: u32,
+	missed: u32,
+	short: u32,
+	dropped: u32,
+	missing_blocks: u64,
+}
+
+impl CollatorCounts {
+	fn missing(&self) -> u32 {
+		self.missed + self.short + self.dropped
+	}
+}
+
+/// Slot counts per collator over the run.
+#[derive(Debug, Default)]
+pub(crate) struct CollatorSummary {
+	collators: BTreeMap<AccountId32, CollatorCounts>,
+}
+
+impl CollatorSummary {
+	fn add(&mut self, slot: &ClosedSlot) {
+		let counts = self.collators.entry(slot.owner).or_default();
+		counts.owned += 1;
+		match slot.kind {
+			Some(MissedSlotKind::Missed) => counts.missed += 1,
+			Some(MissedSlotKind::Short) => counts.short += 1,
+			Some(MissedSlotKind::Dropped) => counts.dropped += 1,
+			None => return,
+		}
+		counts.missing_blocks += u64::from(slot.missing_blocks());
+	}
+}
+
+impl fmt::Display for CollatorSummary {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		if self.collators.is_empty() {
+			return Ok(())
+		}
+		let mut collators: Vec<_> = self.collators.iter().collect();
+		collators.sort_by_key(|(_, counts)| std::cmp::Reverse((counts.missing(), counts.missing_blocks)));
+		writeln!(f, "Collator Aura slots (owned, missed, short, dropped, missing blocks):")?;
+		for (collator, counts) in collators {
+			writeln!(
+				f,
+				"    {} {} {} {} {} {}",
+				collator, counts.owned, counts.missed, counts.short, counts.dropped, counts.missing_blocks
+			)?;
+		}
+		Ok(())
+	}
 }
 
 #[cfg(test)]
@@ -452,259 +702,302 @@ mod tests {
 	use super::*;
 	use SubxtCandidateEventType::*;
 	use parity_scale_codec::Encode;
-	use polkadot_introspector_essentials::types::{Digest, DigestItem, Header, header_hash};
+	use polkadot_introspector_essentials::types::{Digest, DigestItem};
+	use std::collections::{HashMap, HashSet};
 
-	const RELAY_SLOT: Slot = 290_000_000;
 	const RELAY_SLOT_MS: u64 = 6000;
-	const RELAY_TS: Timestamp = RELAY_SLOT * RELAY_SLOT_MS;
-	/// A para with 12 second slots, two relay slots each.
-	const SLOT: Slot = RELAY_SLOT / 2;
+	const SLOT: Slot = 100;
 
-	fn header(number: u32, slot: Slot) -> Header {
-		Header {
-			parent_hash: H256::zero(),
-			number,
-			state_root: H256::zero(),
-			extrinsics_root: H256::zero(),
-			digest: Digest {
-				logs: vec![DigestItem::PreRuntime(*b"aura", slot.encode()), DigestItem::Seal(*b"aura", vec![0; 64])],
-			},
-		}
+	fn account(i: u8) -> AccountId32 {
+		AccountId32([i; 32])
 	}
 
-	fn head(event: SubxtCandidateEventType, number: u32, slot: Slot) -> (SubxtCandidateEventType, Vec<u8>) {
-		(event, header(number, slot).encode())
+	struct MockNode {
+		headers: HashMap<H256, Header>,
+		/// Session validators by block; blocks not listed have `validators`
+		validators_at: HashMap<H256, Vec<AccountId32>>,
+		validators: Vec<AccountId32>,
+		slot_duration_at: HashMap<H256, u64>,
+		slot_duration: u64,
+		target_block_rate: Option<u32>,
+		pruned: HashSet<H256>,
+		/// Every request fails
+		down: bool,
 	}
 
-	/// Processes the heads of the relay block in relay slot `RELAY_SLOT + n`.
-	fn find(
-		tracker: &mut AuraSlotTracker,
-		heads: &[(SubxtCandidateEventType, Vec<u8>)],
-		n: u64,
-	) -> Vec<(Slot, MissedSlotKind, u32, MissCause)> {
-		find_in(tracker, heads, n, false)
-	}
-
-	fn find_in(
-		tracker: &mut AuraSlotTracker,
-		heads: &[(SubxtCandidateEventType, Vec<u8>)],
-		n: u64,
-		new_session: bool,
-	) -> Vec<(Slot, MissedSlotKind, u32, MissCause)> {
-		tracker
-			.find_missed(heads, RELAY_TS + n * RELAY_SLOT_MS, Some(RELAY_SLOT + n), new_session)
-			.into_iter()
-			.map(|(missed, _)| (missed.slot, missed.kind, missed.blocks, missed.cause))
-			.collect()
-	}
-
-	/// Includes `blocks` blocks of each of the next `slots` slots, one candidate per block, in relay
-	/// slots without gaps; returns the next block number.
-	fn produce(tracker: &mut AuraSlotTracker, mut number: u32, first: Slot, slots: u64, blocks: u32) -> u32 {
-		for slot in first..first + slots {
-			for _ in 0..blocks {
-				let n = (slot - SLOT) * 2;
-				assert_eq!(find(tracker, &[head(Included, number, slot)], n), vec![]);
-				find(tracker, &[], n + 1);
-				number += 1;
+	impl Default for MockNode {
+		fn default() -> Self {
+			Self {
+				headers: HashMap::new(),
+				validators_at: HashMap::new(),
+				validators: vec![account(0), account(1), account(2)],
+				slot_duration_at: HashMap::new(),
+				slot_duration: 6000,
+				target_block_rate: Some(2),
+				pruned: HashSet::new(),
+				down: false,
 			}
 		}
-		number
 	}
 
-	#[test]
-	fn test_aura_author() {
-		let authorities = [[1; 32], [2; 32], [3; 32]];
-		assert_eq!(aura_author(7, &authorities), Some(&[2; 32]));
-		assert_eq!(aura_author(9, &authorities), Some(&[1; 32]));
-		assert_eq!(aura_author(1, &[]), None);
-	}
-
-	#[test]
-	fn test_slot_duration() {
-		assert_eq!(derive_slot_duration(RELAY_TS, RELAY_SLOT / 2), Some(12000));
-		assert_eq!(derive_slot_duration(RELAY_TS, RELAY_SLOT), Some(6000));
-		assert_eq!(derive_slot_duration(RELAY_TS, RELAY_SLOT * 3), Some(2000));
-		// The relay parent of the block is a few slots behind
-		assert_eq!(derive_slot_duration(RELAY_TS + 3 * RELAY_SLOT_MS, RELAY_SLOT / 4), Some(24000));
-		assert_eq!(derive_slot_duration(RELAY_TS, 0), None);
-
-		let mut tracker = AuraSlotTracker::default();
-		tracker.find_missed(&[], RELAY_SLOT * 2000 + 500, Some(RELAY_SLOT), false);
-		assert_eq!(tracker.relay_slot_ms, Some(2000));
-	}
-
-	#[test]
-	fn test_custom_head_data_is_skipped() {
-		let mut tracker = AuraSlotTracker::default();
-		assert!(find(&mut tracker, &[(Included, vec![1, 2, 3])], 0).is_empty());
-		assert_eq!(tracker.last, None);
-		assert_eq!(tracker.slot_duration_ms, None);
-	}
-
-	#[test]
-	fn test_missed_slots() {
-		let mut tracker = AuraSlotTracker::default();
-		find(&mut tracker, &[head(Included, 1, SLOT)], 0);
-		assert_eq!(tracker.slot_duration_ms, Some(12000));
-
-		// Slot `SLOT + 2` was backed, so its collator is not blamed
-		for n in 1..8 {
-			find(&mut tracker, &[head(Backed, 2, SLOT + 2)], n);
+	impl MockNode {
+		fn check(&self, at: H256) -> Result<(), NodeError> {
+			if self.down {
+				return Err(NodeError::Other("connection refused".into()))
+			}
+			if self.pruned.contains(&at) {
+				return Err(NodeError::Pruned("State already discarded".into()))
+			}
+			Ok(())
 		}
-		let missed = tracker.find_missed(
-			&[head(Included, 2, SLOT + 4)],
-			RELAY_TS + 8 * RELAY_SLOT_MS,
-			Some(RELAY_SLOT + 8),
-			false,
-		);
-		let slots: Vec<_> = missed.iter().map(|(missed, at)| (missed.slot, missed.cause, *at)).collect();
-		let at = header_hash(&header(1, SLOT));
-		assert_eq!(slots, vec![(SLOT + 1, MissCause::Collator, at), (SLOT + 3, MissCause::Collator, at)]);
-
-		// Several blocks of one slot in one relay block, re-sent by a relay fork, leave no gap
-		let heads = [head(Included, 4, SLOT + 4), head(Included, 3, SLOT + 4)];
-		assert!(find(&mut tracker, &heads, 9).is_empty());
-		assert!(find(&mut tracker, &heads, 9).is_empty());
-		assert_eq!(tracker.last.map(|last| (last.number, last.slot)), Some((4, SLOT + 4)));
-
-		// Three missed slots in a row are a stall
-		for n in 10..16 {
-			find(&mut tracker, &[], n);
-		}
-		let stall = vec![
-			(SLOT + 5, MissedSlotKind::Missed, 0, MissCause::Stall),
-			(SLOT + 6, MissedSlotKind::Missed, 0, MissCause::Stall),
-			(SLOT + 7, MissedSlotKind::Missed, 0, MissCause::Stall),
-		];
-		assert_eq!(find(&mut tracker, &[head(Included, 5, SLOT + 8)], 16), stall);
-
-		// A jump larger than the history is not reported slot by slot, in either direction
-		assert!(find(&mut tracker, &[head(Included, 6, SLOT + 9 + SLOT_HISTORY)], 18).is_empty());
-		assert!(find(&mut tracker, &[head(Included, 7, Slot::MAX)], 18).is_empty());
-		assert!(find(&mut tracker, &[head(Included, 8, SLOT + 10)], 20).is_empty());
-		assert_eq!(tracker.last.map(|last| last.slot), Some(SLOT + 10));
-		assert_eq!(tracker.base, None);
 	}
 
-	#[test]
-	fn test_relay_causes() {
-		let mut tracker = AuraSlotTracker::default();
-		find(&mut tracker, &[head(Included, 1, SLOT)], 0);
-		find(&mut tracker, &[], 1);
-
-		// Relay slot 3 has no block, so para slot `SLOT + 1` is not its collator's fault
-		find(&mut tracker, &[], 2);
-		let missed = find(&mut tracker, &[head(Included, 2, SLOT + 2)], 4);
-		assert_eq!(missed, vec![(SLOT + 1, MissedSlotKind::Missed, 0, MissCause::Relay)]);
-
-		// Nor is a slot at a session change
-		for n in 5..8 {
-			find(&mut tracker, &[], n);
+	impl ParaNode for MockNode {
+		async fn header(&mut self, hash: H256) -> Result<Option<Header>, NodeError> {
+			if self.down {
+				return Err(NodeError::Other("connection refused".into()))
+			}
+			Ok(self.headers.get(&hash).cloned())
 		}
-		let missed = find(&mut tracker, &[head(Included, 3, SLOT + 4)], 8);
-		assert_eq!(missed, vec![(SLOT + 3, MissedSlotKind::Missed, 0, MissCause::Collator)]);
-		find(&mut tracker, &[], 9);
-		find(&mut tracker, &[], 10);
-		find_in(&mut tracker, &[], 11, true);
-		let missed = find(&mut tracker, &[head(Included, 4, SLOT + 6)], 12);
-		assert_eq!(missed, vec![(SLOT + 5, MissedSlotKind::Missed, 0, MissCause::Relay)]);
 
-		// Nor what follows a timed-out candidate until the next included block
-		for n in 13..18 {
-			find(&mut tracker, &[], n);
+		async fn validators(&mut self, at: H256) -> Result<Vec<AccountId32>, NodeError> {
+			self.check(at)?;
+			Ok(self.validators_at.get(&at).unwrap_or(&self.validators).clone())
 		}
-		find(&mut tracker, &[head(TimedOut, 5, SLOT + 7)], 15);
-		let missed = find(&mut tracker, &[head(Included, 5, SLOT + 9)], 18);
-		assert_eq!(missed, vec![(SLOT + 8, MissedSlotKind::Missed, 0, MissCause::Relay)]);
-		for n in 19..22 {
-			find(&mut tracker, &[], n);
+
+		async fn slot_duration(&mut self, at: H256) -> Result<u64, NodeError> {
+			self.check(at)?;
+			Ok(*self.slot_duration_at.get(&at).unwrap_or(&self.slot_duration))
 		}
-		let missed = find(&mut tracker, &[head(Included, 6, SLOT + 11)], 22);
-		assert_eq!(missed, vec![(SLOT + 10, MissedSlotKind::Missed, 0, MissCause::Collator)]);
+
+		async fn target_block_rate(&mut self, at: H256) -> Result<u32, NodeError> {
+			self.check(at)?;
+			self.target_block_rate
+				.ok_or_else(|| NodeError::NoApi("Exported method is not found".into()))
+		}
 	}
 
-	#[test]
-	fn test_short_slots() {
-		let mut tracker = AuraSlotTracker::default();
-		// Warm-up: four blocks per slot; the first slot is not counted and the last is not settled
-		let samples = BLOCKS_PER_SLOT_MIN_SAMPLES as u64;
-		let mut number = produce(&mut tracker, 1, SLOT, 1, 1);
-		number = produce(&mut tracker, number, SLOT + 1, samples, 4);
-		assert_eq!(tracker.expected_blocks(), None);
-		// A slot with one block more does not raise the expectation
-		number = produce(&mut tracker, number, SLOT + samples + 1, 1, 5);
-		number = produce(&mut tracker, number, SLOT + samples + 2, 1, 4);
-		assert_eq!(tracker.expected_blocks(), Some(4));
-
-		// Two blocks in the next slot, reported once a block of a later slot is included
-		let slot = SLOT + samples + 3;
-		let n = (slot - SLOT) * 2;
-		find(&mut tracker, &[head(Included, number, slot), head(Included, number + 1, slot)], n);
-		find(&mut tracker, &[], n + 1);
-		let missed = find(&mut tracker, &[head(Included, number + 2, slot + 1)], n + 2);
-		assert_eq!(missed, vec![(slot, MissedSlotKind::Short, 2, MissCause::Collator)]);
-
-		// A short slot with a relay slot without a block is the relay chain's
-		let missed = find(&mut tracker, &[head(Included, number + 3, slot + 2)], n + 4);
-		assert_eq!(missed, vec![(slot + 1, MissedSlotKind::Short, 1, MissCause::Relay)]);
-		// The third short slot in a row is a stall
-		find(&mut tracker, &[], n + 5);
-		let missed = find(&mut tracker, &[head(Included, number + 4, slot + 3)], n + 6);
-		assert_eq!(missed, vec![(slot + 2, MissedSlotKind::Short, 1, MissCause::Stall)]);
-		// A full slot ends the run
-		let heads: Vec<_> = (5..8).map(|i| head(Included, number + i, slot + 3)).collect();
-		assert!(find(&mut tracker, &heads, n + 7).is_empty());
-		assert!(find(&mut tracker, &[head(Included, number + 8, slot + 4)], n + 8).is_empty());
-		assert_eq!(tracker.short_run, 0);
+	/// A chain of parachain blocks known to the mock node.
+	struct Chain {
+		tracker: SlotTracker<MockNode>,
+		blocks: Vec<Header>,
 	}
 
-	#[test]
-	fn test_timed_out_resent_by_fork() {
-		let mut tracker = AuraSlotTracker::default();
-		find(&mut tracker, &[head(Included, 1, SLOT)], 0);
-		find(&mut tracker, &[], 1);
-		// Two relay forks at the same height both time out block 2 and include its replacement
-		let heads = [head(TimedOut, 2, SLOT + 1), head(Included, 2, SLOT + 1)];
-		find(&mut tracker, &heads, 2);
-		find(&mut tracker, &heads, 2);
-		assert!(!tracker.timed_out);
-		find(&mut tracker, &[], 3);
-		find(&mut tracker, &[], 4);
-		find(&mut tracker, &[], 5);
-		let missed = find(&mut tracker, &[head(Included, 3, SLOT + 3)], 6);
-		assert_eq!(missed, vec![(SLOT + 2, MissedSlotKind::Missed, 0, MissCause::Collator)]);
+	impl Chain {
+		fn new(node: MockNode) -> Self {
+			Self { tracker: SlotTracker::new(node, RELAY_SLOT_MS), blocks: Vec::new() }
+		}
+
+		/// Builds a block of `slot` on top of the last one and returns it.
+		fn build(&mut self, slot: Slot, extra: Vec<DigestItem>) -> Header {
+			let (parent_hash, number) = self.blocks.last().map_or((H256::zero(), 1), |b| (hash_of(b), b.number + 1));
+			let mut logs = vec![DigestItem::PreRuntime(*b"aura", slot.encode())];
+			logs.extend(extra);
+			logs.push(DigestItem::Seal(*b"aura", vec![0; 64]));
+			let header = Header {
+				parent_hash,
+				number,
+				state_root: H256::zero(),
+				extrinsics_root: H256::zero(),
+				digest: Digest { logs },
+			};
+			self.tracker.node.headers.insert(hash_of(&header), header.clone());
+			self.blocks.push(header.clone());
+			header
+		}
+
+		/// Builds `blocks` blocks of each slot in `slots` and includes the last one.
+		async fn include(&mut self, slots: &[(Slot, u32)]) -> Vec<ClosedSlot> {
+			for (slot, blocks) in slots {
+				for _ in 0..*blocks {
+					self.build(*slot, vec![]);
+				}
+			}
+			let head = self.blocks.last().unwrap().encode();
+			self.process(&[(Included, head)]).await
+		}
+
+		async fn process(&mut self, heads: &[(SubxtCandidateEventType, Vec<u8>)]) -> Vec<ClosedSlot> {
+			self.tracker.process(heads).await.unwrap();
+			self.tracker.take_closed()
+		}
+	}
+
+	fn closed_slot(slot: Slot, owner: u8, built: u32, expected: u32, kind: Option<MissedSlotKind>) -> ClosedSlot {
+		ClosedSlot { slot, owner: account(owner), built, expected, kind }
 	}
 
 	#[tokio::test]
-	async fn test_failing_collator_rpc_backs_off() {
-		let missed = MissedAuraSlot {
-			slot: SLOT,
-			kind: MissedSlotKind::Missed,
-			blocks: 0,
-			expected: None,
-			cause: MissCause::Collator,
-			collator: None,
-		};
-		let mut findings = [(missed, H256::zero())];
-		// Nothing listens there
-		let mut rpc = CollatorRpc::new("ws://127.0.0.1:1".to_string(), RetryOptions::default(), 42);
-		for failures in 1..=8 {
-			// Connects in the background without waiting for it
-			rpc.name(&mut findings).await;
-			assert!(rpc.connecting.is_some());
-			while !rpc.connecting.as_ref().unwrap().is_finished() {
-				tokio::task::yield_now().await;
-			}
-			rpc.name(&mut findings).await;
-			assert_eq!(rpc.failures, failures);
-			let cooldown = RPC_COOLDOWN_BLOCKS << (failures - 1).min(RPC_COOLDOWN_MAX_DOUBLINGS);
-			assert_eq!(rpc.cooldown, cooldown);
-			for _ in 0..cooldown {
-				rpc.name(&mut findings).await;
-			}
-			assert!(rpc.connecting.is_none());
-		}
-		assert_eq!(findings[0].0.collator, None);
+	async fn test_counts_every_block_between_included_heads() {
+		let mut chain = Chain::new(MockNode::default());
+		// The open slot at start gives nothing, even with too few blocks
+		assert!(chain.include(&[(SLOT, 1)]).await.is_empty());
+		// One candidate carries the blocks of three slots: a full one, a short one and a missed one
+		let closed = chain.include(&[(SLOT + 1, 2), (SLOT + 2, 1), (SLOT + 4, 1)]).await;
+		assert_eq!(
+			closed,
+			vec![
+				closed_slot(SLOT + 1, 2, 2, 2, None),
+				closed_slot(SLOT + 2, 0, 1, 2, Some(MissedSlotKind::Short)),
+				closed_slot(SLOT + 3, 1, 0, 2, Some(MissedSlotKind::Missed)),
+			]
+		);
+		// The open slot is reported once a block of a later slot is included
+		assert!(chain.include(&[(SLOT + 4, 1)]).await.is_empty());
+		assert_eq!(chain.include(&[(SLOT + 5, 1)]).await, vec![closed_slot(SLOT + 4, 2, 2, 2, None)]);
+		// Heads already processed, e.g. re-sent by a relay fork, are skipped
+		let head = chain.blocks[2].encode();
+		assert!(chain.process(&[(Included, head)]).await.is_empty());
+	}
+
+	#[tokio::test]
+	async fn test_dropped_slots() {
+		let mut chain = Chain::new(MockNode::default());
+		chain.include(&[(SLOT, 1)]).await;
+		// A block of slot `SLOT + 1` is backed and never included: its replacement is built later
+		let dropped = Header { number: 99, ..chain.build(SLOT + 1, vec![]) };
+		chain.blocks.pop();
+		assert!(chain.process(&[(Backed, dropped.encode())]).await.is_empty());
+		let closed = chain.include(&[(SLOT + 2, 1), (SLOT + 3, 1)]).await;
+		assert_eq!(
+			closed,
+			vec![
+				// The start slot is not counted
+				closed_slot(SLOT + 1, 2, 0, 2, Some(MissedSlotKind::Dropped)),
+				closed_slot(SLOT + 2, 0, 1, 2, Some(MissedSlotKind::Short)),
+			]
+		);
+
+		// A backed block that is included later counts as built, so the slot is short
+		let block = chain.build(SLOT + 3, vec![]);
+		assert!(chain.process(&[(Backed, block.encode())]).await.is_empty());
+		let closed = chain.include(&[(SLOT + 4, 1)]).await;
+		assert_eq!(closed, vec![closed_slot(SLOT + 3, 1, 2, 2, None)]);
+	}
+
+	#[tokio::test]
+	async fn test_restarts() {
+		let mut chain = Chain::new(MockNode::default());
+		chain.include(&[(SLOT, 1)]).await;
+		chain.include(&[(SLOT + 1, 2)]).await;
+
+		// A relay session change: the open slot and the empty slots before the next head give nothing
+		chain.tracker.restart("test");
+		assert!(chain.include(&[(SLOT + 2, 1), (SLOT + 4, 1)]).await.is_empty());
+		assert_eq!(chain.tracker.open.as_ref().map(|open| (open.slot, open.counted)), Some((SLOT + 4, false)));
+		assert_eq!(
+			chain.include(&[(SLOT + 6, 2)]).await,
+			vec![closed_slot(SLOT + 5, 0, 0, 2, Some(MissedSlotKind::Missed))]
+		);
+
+		// Parent hashes that do not reach the last processed block: a block the node does not have
+		let unknown = chain.build(SLOT + 7, vec![]);
+		chain.tracker.node.headers.remove(&hash_of(&unknown));
+		assert!(chain.include(&[(SLOT + 8, 1)]).await.is_empty());
+		assert_eq!(chain.tracker.open.as_ref().map(|open| (open.slot, open.counted)), Some((SLOT + 8, false)));
+		assert_eq!(chain.tracker.last.map(|(number, _)| number), Some(chain.blocks.last().unwrap().number));
+		assert_eq!(chain.include(&[(SLOT + 9, 2)]).await, vec![]);
+		assert_eq!(chain.include(&[(SLOT + 10, 2)]).await, vec![closed_slot(SLOT + 9, 1, 2, 2, None)]);
+
+		// A slot duration change at a runtime upgrade
+		let upgrade = chain.build(SLOT + 11, vec![DigestItem::RuntimeEnvironmentUpdated]);
+		chain.tracker.node.slot_duration_at.insert(hash_of(&upgrade), 12000);
+		chain.tracker.node.slot_duration = 12000;
+		assert_eq!(chain.include(&[(SLOT + 12, 1)]).await, vec![closed_slot(SLOT + 10, 2, 2, 2, None)]);
+		assert_eq!(chain.tracker.open.as_ref().map(|open| (open.slot, open.counted)), Some((SLOT + 12, false)));
+		// The expected count follows the new duration: 2 blocks per relay slot × 2 relay slots
+		assert_eq!(chain.tracker.expected(), 4);
+		assert!(chain.include(&[(SLOT + 13, 4)]).await.is_empty());
+		assert_eq!(chain.include(&[(SLOT + 14, 1)]).await, vec![closed_slot(SLOT + 13, 2, 4, 4, None)]);
+	}
+
+	#[tokio::test]
+	async fn test_owners_follow_aura_authorities_change() {
+		let mut chain = Chain::new(MockNode::default());
+		chain.include(&[(SLOT, 1)]).await;
+		// The block with the change is still built by the old set, the empty slot after it is the new one's
+		let change = chain.build(SLOT + 1, vec![DigestItem::Consensus(*b"aura", (1u8, vec![[9u8; 32]]).encode())]);
+		chain
+			.tracker
+			.node
+			.validators_at
+			.insert(hash_of(&change), vec![account(7), account(8)]);
+		let closed = chain.include(&[(SLOT + 3, 2)]).await;
+		assert_eq!(
+			closed,
+			vec![
+				closed_slot(SLOT + 1, 2, 1, 2, Some(MissedSlotKind::Short)),
+				closed_slot(SLOT + 2, 7, 0, 2, Some(MissedSlotKind::Missed))
+			]
+		);
+		assert_eq!(chain.include(&[(SLOT + 4, 2)]).await, vec![closed_slot(SLOT + 3, 8, 2, 2, None)]);
+
+		// The node has pruned the state with the collator list: tracking restarts
+		let change = chain.build(SLOT + 5, vec![DigestItem::Consensus(*b"aura", (1u8, vec![[9u8; 32]]).encode())]);
+		chain.tracker.node.pruned.insert(hash_of(&change));
+		chain.include(&[(SLOT + 6, 2)]).await;
+		assert_eq!(chain.tracker.open.as_ref().map(|open| (open.slot, open.counted)), Some((SLOT + 6, false)));
+	}
+
+	#[tokio::test]
+	async fn test_runtime_without_target_block_rate() {
+		let mut chain = Chain::new(MockNode { target_block_rate: None, ..Default::default() });
+		chain.include(&[(SLOT, 1)]).await;
+		let closed = chain.include(&[(SLOT + 1, 1), (SLOT + 3, 1)]).await;
+		assert_eq!(
+			closed,
+			vec![closed_slot(SLOT + 1, 2, 1, 1, None), closed_slot(SLOT + 2, 0, 0, 1, Some(MissedSlotKind::Missed))]
+		);
+	}
+
+	#[tokio::test]
+	async fn test_failed_check_at_start_stops_tracking() {
+		let mut chain = Chain::new(MockNode { down: true, ..Default::default() });
+		let head = chain.build(SLOT, vec![]).encode();
+		assert!(chain.tracker.process(&[(Included, head)]).await.is_err());
+
+		// A node of another chain does not have the block
+		let mut chain = Chain::new(MockNode::default());
+		let head = chain.build(SLOT, vec![]);
+		chain.tracker.node.headers.clear();
+		assert!(chain.tracker.process(&[(Included, head.encode())]).await.is_err());
+
+		// Custom head data is skipped
+		let mut chain = Chain::new(MockNode::default());
+		assert!(chain.tracker.process(&[(Included, vec![1, 2, 3])]).await.is_ok());
+		assert_eq!(chain.tracker.last, None);
+	}
+
+	#[test]
+	fn test_finding_lines_and_summary() {
+		let slots = [
+			closed_slot(SLOT, 0, 2, 2, None),
+			closed_slot(SLOT + 1, 1, 1, 2, Some(MissedSlotKind::Short)),
+			closed_slot(SLOT + 2, 2, 0, 2, Some(MissedSlotKind::Missed)),
+			closed_slot(SLOT + 3, 0, 0, 2, Some(MissedSlotKind::Missed)),
+			closed_slot(SLOT + 4, 1, 0, 2, Some(MissedSlotKind::Missed)),
+			closed_slot(SLOT + 5, 2, 0, 2, Some(MissedSlotKind::Dropped)),
+		];
+		let lines = finding_lines(1000, &slots);
+		assert_eq!(lines.len(), 3);
+		assert!(lines[0].contains("slot 101, 1/2 blocks"));
+		assert!(lines[1].contains("slots 102-104 (3 slots), 0/2 blocks each"));
+		assert!(lines[1].contains(&format!("{}, {}, {}", account(2), account(0), account(1))));
+		assert!(lines[2].contains("DROPPED"));
+
+		let mut summary = CollatorSummary::default();
+		slots.iter().for_each(|slot| summary.add(slot));
+		assert_eq!(
+			summary.collators[&account(0)],
+			CollatorCounts { owned: 2, missed: 1, short: 0, dropped: 0, missing_blocks: 2 }
+		);
+		assert_eq!(
+			summary.collators[&account(1)],
+			CollatorCounts { owned: 2, missed: 1, short: 1, dropped: 0, missing_blocks: 3 }
+		);
+		assert_eq!(
+			summary.collators[&account(2)],
+			CollatorCounts { owned: 2, missed: 1, short: 0, dropped: 1, missing_blocks: 4 }
+		);
 	}
 }
