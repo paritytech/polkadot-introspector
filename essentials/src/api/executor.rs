@@ -69,6 +69,7 @@ pub enum Request {
 	GetBabeAuthorithies(H256),
 	GetBabeCurrentSlot(H256),
 	GetBabeKeyOwner(H256, [u8; 32]),
+	GetBabeSlotDuration(H256),
 }
 
 /// Response types for APIs.
@@ -114,6 +115,8 @@ enum Response {
 	BabeCurrentSlot(Option<Slot>),
 	/// Babe key owner
 	BabeKeyOwner(Option<AccountId32>),
+	/// Babe slot duration in ms
+	BabeSlotDuration(u64),
 }
 
 #[derive(Debug, Error)]
@@ -236,6 +239,7 @@ impl RequestExecutorBackend {
 			GetBabeAuthorithies(hash) => BabeAuthorithies(client.get_babe_authorities(hash).await?),
 			GetBabeCurrentSlot(hash) => BabeCurrentSlot(client.get_babe_current_slot(hash).await?),
 			GetBabeKeyOwner(hash, key) => BabeKeyOwner(client.get_babe_key_owner(hash, &key).await?),
+			GetBabeSlotDuration(hash) => BabeSlotDuration(client.get_babe_slot_duration(hash).await?),
 		};
 
 		Ok(response)
@@ -502,5 +506,13 @@ impl RequestExecutor {
 		key: [u8; 32],
 	) -> color_eyre::Result<Option<AccountId32>, RequestExecutorError> {
 		wrap_backend_call!(self, url, GetBabeKeyOwner, BabeKeyOwner, hash, key)
+	}
+
+	pub async fn get_babe_slot_duration(
+		&mut self,
+		url: &str,
+		hash: H256,
+	) -> color_eyre::Result<u64, RequestExecutorError> {
+		wrap_backend_call!(self, url, GetBabeSlotDuration, BabeSlotDuration, hash)
 	}
 }

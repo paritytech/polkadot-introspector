@@ -24,7 +24,7 @@ pub type BlockNumber = u32;
 pub type PolkadotHash = H256;
 pub type Timestamp = u64;
 pub type ClaimQueue = Vec<(u32, Vec<u32>)>;
-/// BABE slot. Must stay a `u64`: the author selection hashes its 8-byte SCALE encoding.
+/// BABE or Aura slot. Must stay a `u64`: the BABE author selection hashes its 8-byte SCALE encoding.
 pub type Slot = u64;
 /// Authority discovery key of every queued validator.
 pub type QueuedKeys = Vec<(AccountId32, [u8; 32])>;
@@ -91,7 +91,8 @@ impl std::str::FromStr for AccountId32 {
 	}
 }
 
-/// A relay-chain block header, in SCALE order. The block hash is the hash of its encoding.
+/// A relay chain or Cumulus parachain block header, in SCALE order. The block hash is the hash of
+/// its encoding.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct Header {
 	pub parent_hash: H256,
@@ -102,7 +103,7 @@ pub struct Header {
 	pub digest: Digest,
 }
 
-/// A block digest. The tools never read inside the items, but they are part of the hashed encoding.
+/// A block digest. Items are part of the hashed encoding; only the Aura items are read.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct Digest {
 	pub logs: Vec<DigestItem>,

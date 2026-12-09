@@ -21,11 +21,12 @@
 use crate::{
 	api::decode::{
 		DecodedBabeEpoch, DecodedDispute, babe_current_slot_key, decode_account_id, decode_account_keys,
-		decode_availability_cores, decode_babe_epoch, decode_candidate_events, decode_claim_queue, decode_disputes,
-		decode_hrmp_channel, decode_hrmp_channel_digests, decode_para_ids, decode_parainherent,
-		decode_queued_authority_discovery_keys, decode_session_index, decode_slot, decode_timestamp,
-		decode_validator_groups, hrmp_channel_digests_key, hrmp_channels_key, hrmp_egress_channels_index_key,
-		para_session_account_keys_key, queued_keys_key, session_key_owner_key, timestamp_now_key,
+		decode_aura_slot_duration, decode_availability_cores, decode_babe_epoch, decode_babe_slot_duration,
+		decode_candidate_events, decode_claim_queue, decode_disputes, decode_hrmp_channel, decode_hrmp_channel_digests,
+		decode_para_ids, decode_parainherent, decode_queued_authority_discovery_keys, decode_session_index,
+		decode_session_validators, decode_slot, decode_target_block_rate, decode_timestamp, decode_validator_groups,
+		hrmp_channel_digests_key, hrmp_channels_key, hrmp_egress_channels_index_key, para_session_account_keys_key,
+		queued_keys_key, session_key_owner_key, session_validators_key, timestamp_now_key,
 	},
 	chain_events::SubxtCandidateEvent,
 	types::{
@@ -50,6 +51,9 @@ use subxt::{
 	utils::fetch_chainspec_from_rpc_node,
 };
 use thiserror::Error;
+
+/// An RPC client of a node.
+pub type OnlineApiClient = ApiClient<OnlineClient<PolkadotConfig>>;
 
 /// A live stream of `(header, block hash)` pairs from a chain-head subscription.
 pub type HeaderStream = StreamOf<Result<(Header, H256), ClientError>>;
@@ -283,6 +287,31 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 		self.storage_via_rpc(hash, &key, "Session.KeyOwner", decode_account_id).await
 	}
 
+	/// Reads the relay chain slot duration in ms through the `BabeApi_configuration` runtime call.
+	pub async fn get_babe_slot_duration(&self, hash: H256) -> Result<u64, ClientError> {
+		self.state_call_decoded(hash, "BabeApi_configuration", decode_babe_slot_duration)
+			.await
+	}
+
+	/// Reads `Session::Validators` of a parachain: the collators, in the order of the Aura authorities.
+	pub async fn get_session_validators(&self, hash: H256) -> Result<Option<Vec<AccountId32>>, ClientError> {
+		self.storage_via_rpc(hash, &session_validators_key(), "Session.Validators", decode_session_validators)
+			.await
+	}
+
+	/// Reads the Aura slot duration in ms of a parachain through the `AuraApi_slot_duration` runtime call.
+	pub async fn get_aura_slot_duration(&self, hash: H256) -> Result<u64, ClientError> {
+		self.state_call_decoded(hash, "AuraApi_slot_duration", decode_aura_slot_duration)
+			.await
+	}
+
+	/// Reads the target blocks per relay chain slot of a parachain through the
+	/// `TargetBlockRate_target_block_rate` runtime call.
+	pub async fn get_target_block_rate(&self, hash: H256) -> Result<u32, ClientError> {
+		self.state_call_decoded(hash, "TargetBlockRate_target_block_rate", decode_target_block_rate)
+			.await
+	}
+
 	pub async fn get_occupied_cores(&self, hash: H256) -> Result<Vec<CoreOccupied>, ClientError> {
 		self.state_call_decoded(hash, "ParachainHost_availability_cores", decode_availability_cores)
 			.await
@@ -417,10 +446,7 @@ impl<T: OnlineClientT<PolkadotConfig>> ApiClient<T> {
 	}
 }
 
-pub async fn build_online_client(
-	url: &str,
-	mode: ApiClientMode,
-) -> Result<ApiClient<OnlineClient<PolkadotConfig>>, String> {
+pub async fn build_online_client(url: &str, mode: ApiClientMode) -> Result<OnlineApiClient, String> {
 	let (client, rpc_client) = match mode {
 		ApiClientMode::RPC => {
 			let rpc_client = RpcClient::from_url(url)

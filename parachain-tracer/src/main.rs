@@ -27,8 +27,12 @@
 //! The CLI interface is useful for debugging/diagnosing issues with the parachain block pipeline.
 //! Soon: CI integration also supported via Prometheus metrics exporting.
 
-use crate::prometheus::PrometheusMetrics;
+use crate::{
+	aura_slots::{CollatorSlots, SlotMessage},
+	prometheus::PrometheusMetrics,
+};
 use clap::{CommandFactory, Parser, error::ErrorKind};
+use color_eyre::eyre::eyre;
 use colored::Colorize;
 use crossterm::style::Stylize;
 use futures::{StreamExt, future, stream::FuturesUnordered};
@@ -53,6 +57,7 @@ use tokio::sync::broadcast::Sender as BroadcastSender;
 use tracker::SubxtTracker;
 use tracker_storage::TrackerStorage;
 
+mod aura_slots;
 mod message_queues_tracker;
 mod parachain_block_info;
 mod prometheus;
@@ -102,6 +107,11 @@ pub(crate) struct ParachainTracerOptions {
 	/// Defines client to communicate with rpc node.
 	#[clap(long = "client", default_value_t, value_enum)]
 	pub api_client_mode: ApiClientMode,
+	/// Parachain node as `<PARA_ID>=<URL>`, used to report the Aura slots of the parachain with no
+	/// blocks or too few blocks and their collators. Can be repeated. Always uses the RPC client.
+	/// Historical mode needs an archive node.
+	#[clap(long = "collator-ws", value_parser = parse_collator_ws)]
+	collator_ws: Vec<(u32, String)>,
 	/// Run in historical mode to trace parachains between specific blocks instead of following live chain progress
 	#[clap(name = "historical", long, requires = "from", requires = "to", conflicts_with = "subscribe_mode")]
 	is_historical: bool,
@@ -120,11 +130,19 @@ pub(crate) struct ParachainTracerOptions {
 	pub retry: RetryOptions,
 }
 
+fn parse_collator_ws(value: &str) -> Result<(u32, String), String> {
+	let (para_id, url) = value.split_once('=').ok_or("expected `<PARA_ID>=<URL>`")?;
+	let para_id = para_id.parse().map_err(|e| format!("invalid parachain id `{para_id}`: {e}"))?;
+	Ok((para_id, url.to_string()))
+}
+
 #[derive(Clone)]
 pub(crate) struct ParachainTracer {
 	opts: ParachainTracerOptions,
 	node: String,
 	metrics: Metrics,
+	/// Relay chain slot duration in ms, read when a parachain node is given.
+	relay_slot_ms: Option<u64>,
 }
 
 impl ParachainTracer {
@@ -133,17 +151,25 @@ impl ParachainTracer {
 		let node = opts.node.clone();
 		opts.mode = opts.mode.or(Some(ParachainTracerMode::Cli));
 
-		Ok(ParachainTracer { opts, node, metrics })
+		Ok(ParachainTracer { opts, node, metrics, relay_slot_ms: None })
 	}
 
 	/// Spawn the UI and subxt tasks and return their futures.
 	pub(crate) async fn run(
-		self,
+		mut self,
 		shutdown_tx: &BroadcastSender<()>,
 		consumer_config: EventConsumerInit<ChainSubscriptionEvent>,
 		executor: &mut RequestExecutor,
 	) -> color_eyre::Result<Vec<tokio::task::JoinHandle<()>>> {
 		let mut output_futures = vec![];
+
+		if !self.opts.collator_ws.is_empty() {
+			let hash = executor
+				.get_block_hash(&self.node, None)
+				.await?
+				.ok_or_else(|| eyre!("no relay chain head"))?;
+			self.relay_slot_ms = Some(executor.get_babe_slot_duration(&self.node, hash).await?);
+		}
 
 		let mut collector = Collector::new(self.opts.node.as_str(), self.opts.collector_opts.clone(), executor.clone());
 		collector.spawn(shutdown_tx).await?;
@@ -333,12 +359,32 @@ impl ParachainTracer {
 
 		tokio::spawn(async move {
 			let mut shutdown_rx = shutdown_tx.subscribe();
+			let collator_slots = self
+				.opts
+				.collator_ws
+				.iter()
+				.rfind(|(id, _)| *id == para_id)
+				.zip(self.relay_slot_ms)
+				.map(|((_, url), relay_slot_ms)| {
+					CollatorSlots::spawn(
+						para_id,
+						url.clone(),
+						relay_slot_ms,
+						self.opts.is_historical,
+						is_cli,
+						metrics.clone(),
+						shutdown_tx.subscribe(),
+					)
+				});
 			loop {
 				tokio::select! {
 					result = from_collector.recv() => {
 						match result {
 							Ok(update_event) => match update_event {
-								CollectorUpdateEvent::NewHead(new_head) =>
+								CollectorUpdateEvent::NewHead(new_head) => {
+									if let Some(collator_slots) = &collator_slots {
+										collator_slots.send(SlotMessage::Heads(new_head.candidate_heads.clone())).await;
+									}
 									for relay_fork in &new_head.relay_parent_hashes {
 										if let Err(e) = tracker.inject_block(*relay_fork, new_head.clone(), &storage).await {
 											error!("error occurred when processing block {}: {:?}", relay_fork, e);
@@ -351,9 +397,13 @@ impl ParachainTracer {
 											println!("{}", progress)
 										}
 										tracker.maybe_reset_state();
-									},
+									}
+								},
 								CollectorUpdateEvent::NewSession(idx) => {
 									tracker.inject_new_session(idx);
+									if let Some(collator_slots) = &collator_slots {
+										collator_slots.send(SlotMessage::SessionChange).await;
+									}
 								},
 								CollectorUpdateEvent::Termination(reason) => {
 									info!("collector is terminating for parachain {}", para_id);
@@ -380,10 +430,21 @@ impl ParachainTracer {
 				}
 			}
 
+			let summary = match collator_slots {
+				Some(collator_slots) => collator_slots.finish().await,
+				None => None,
+			};
 			if is_cli {
 				print!("{}", stats);
 			} else {
 				info!("{}", stats);
+			}
+			if let Some(summary) = summary {
+				if is_cli {
+					print!("{}", summary);
+				} else {
+					info!("{}", summary);
+				}
 			}
 		})
 	}

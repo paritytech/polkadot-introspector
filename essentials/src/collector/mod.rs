@@ -152,6 +152,8 @@ struct CollectorState {
 	last_finalized_block_number: Option<u32>,
 	/// List of authors that did not author blocks in their slots
 	authors_missing_their_slots: Vec<AccountId32>,
+	/// Head data of the candidate events in the current block, indexed by parachain id
+	candidate_heads: BTreeMap<u32, Vec<(SubxtCandidateEventType, Vec<u8>)>>,
 	/// A list of paras for broadcasting
 	paras_seen: BTreeMap<u32, u32>,
 }
@@ -177,6 +179,8 @@ pub struct NewHeadEvent {
 	pub disputes_concluded: Vec<DisputeInfo>,
 	/// List of accounts that did not author blocks in their slots
 	pub authors_missing_their_slots: Vec<AccountId32>,
+	/// Head data of the candidate events of `para_id` in this block
+	pub candidate_heads: Vec<(SubxtCandidateEventType, Vec<u8>)>,
 }
 
 /// Basic information about a backed candidate
@@ -477,6 +481,7 @@ impl Collector {
 						disputes_concluded: disputes_concluded.clone().unwrap_or_default(),
 						para_id: *para_id,
 						authors_missing_their_slots: self.state.authors_missing_their_slots.clone(),
+						candidate_heads: self.state.candidate_heads.get(para_id).cloned().unwrap_or_default(),
 					}))
 					.await?;
 			}
@@ -528,6 +533,7 @@ impl Collector {
 						disputes_concluded: disputes_concluded.clone().unwrap_or_default(),
 						para_id: *para_id,
 						authors_missing_their_slots: Vec::new(),
+						candidate_heads: self.state.candidate_heads.get(para_id).cloned().unwrap_or_default(),
 					}))
 					.await?;
 			}
@@ -540,6 +546,7 @@ impl Collector {
 		self.state.disputes_seen.clear();
 		self.state.current_relay_chain_block_hashes.clear();
 		self.state.authors_missing_their_slots.clear();
+		self.state.candidate_heads.clear();
 		self.state.current_relay_chain_block_number = block_number;
 		self.state.current_relay_chain_block_hashes.push(block_hash);
 		Ok(())
@@ -846,6 +853,11 @@ impl Collector {
 		&mut self,
 		change_event: &SubxtCandidateEvent,
 	) -> color_eyre::Result<(), CollectorError> {
+		self.state
+			.candidate_heads
+			.entry(change_event.parachain_id)
+			.or_default()
+			.push((change_event.event_type, change_event.head_data.clone()));
 		match change_event.event_type {
 			SubxtCandidateEventType::Backed => {
 				// Candidate should not exist in our storage

@@ -24,8 +24,8 @@
 use crate::{
 	chain_events::{SubxtCandidateEvent, SubxtCandidateEventType},
 	types::{
-		AccountId32, AvailabilityBitfield, ClaimQueue, CoreOccupied, DisputeStatement, DisputeStatementSet, H256,
-		Header, InherentData, PolkadotHash, SubxtHrmpChannel, ValidatorIndex, hash_of,
+		AccountId32, AvailabilityBitfield, ClaimQueue, CoreOccupied, DigestItem, DisputeStatement, DisputeStatementSet,
+		H256, Header, InherentData, PolkadotHash, SubxtHrmpChannel, ValidatorIndex, hash_of,
 	},
 };
 use bitvec::{order::Lsb0, vec::BitVec};
@@ -56,7 +56,7 @@ struct RawCandidateReceipt {
 /// One element of the `ParachainHost_candidate_events` result:
 /// `(CandidateReceipt, HeadData, CoreIndex[, GroupIndex])`, keyed by the same variant indices the
 /// runtime uses. `HeadData` (`Vec<u8>`), `CoreIndex` and `GroupIndex` (`u32`) are decoded through
-/// their SCALE shapes so codec advances past them; only `CoreIndex` is kept.
+/// their SCALE shapes so codec advances past them; `HeadData` and `CoreIndex` are kept.
 #[derive(Decode)]
 enum RawCandidateEvent {
 	#[codec(index = 0)]
@@ -78,12 +78,13 @@ pub fn decode_candidate_events(bytes: &[u8]) -> Result<Vec<SubxtCandidateEvent>>
 	Ok(raw
 		.into_iter()
 		.map(|event| {
-			let (receipt, event_type, core_idx) = match event {
-				RawCandidateEvent::Backed(receipt, _head, core, _group) =>
-					(receipt, SubxtCandidateEventType::Backed, core),
-				RawCandidateEvent::Included(receipt, _head, core, _group) =>
-					(receipt, SubxtCandidateEventType::Included, core),
-				RawCandidateEvent::TimedOut(receipt, _head, core) => (receipt, SubxtCandidateEventType::TimedOut, core),
+			let (receipt, event_type, head_data, core_idx) = match event {
+				RawCandidateEvent::Backed(receipt, head, core, _group) =>
+					(receipt, SubxtCandidateEventType::Backed, head, core),
+				RawCandidateEvent::Included(receipt, head, core, _group) =>
+					(receipt, SubxtCandidateEventType::Included, head, core),
+				RawCandidateEvent::TimedOut(receipt, head, core) =>
+					(receipt, SubxtCandidateEventType::TimedOut, head, core),
 			};
 			SubxtCandidateEvent {
 				candidate_hash: hash_of(&receipt),
@@ -91,6 +92,7 @@ pub fn decode_candidate_events(bytes: &[u8]) -> Result<Vec<SubxtCandidateEvent>>
 				parachain_id: receipt.para_id,
 				event_type,
 				core_idx,
+				head_data,
 			}
 		})
 		.collect())
@@ -326,6 +328,66 @@ pub fn babe_current_slot_key() -> Vec<u8> {
 /// Decodes the `Slot` (`u64`) stored at `Babe::CurrentSlot`. `decode_all` fails loud on trailing bytes.
 pub fn decode_slot(bytes: &[u8]) -> Result<u64> {
 	u64::decode_all(&mut &bytes[..]).map_err(|e| eyre!("slot: cannot decode: {e}"))
+}
+
+/// Engine id of Aura digest items.
+const AURA_ENGINE_ID: [u8; 4] = *b"aura";
+/// Index of `AuthoritiesChange` in the Aura `ConsensusLog`.
+const AURA_AUTHORITIES_CHANGE: u8 = 1;
+
+/// Decodes parachain head data as a Cumulus header and returns it with its Aura slot. Returns `None`
+/// for custom head data or headers without an Aura slot.
+pub fn decode_aura_head(head_data: &[u8]) -> Option<(Header, u64)> {
+	let header = Header::decode_all(&mut &head_data[..]).ok()?;
+	let slot = aura_slot(&header)?;
+	Some((header, slot))
+}
+
+/// Returns the Aura slot of a parachain header, from its pre-runtime digest.
+pub fn aura_slot(header: &Header) -> Option<u64> {
+	header.digest.logs.iter().find_map(|item| match item {
+		DigestItem::PreRuntime(AURA_ENGINE_ID, data) => u64::decode_all(&mut &data[..]).ok(),
+		_ => None,
+	})
+}
+
+/// Returns whether a parachain header carries an Aura `AuthoritiesChange` consensus log.
+pub fn has_aura_authorities_change(header: &Header) -> bool {
+	header.digest.logs.iter().any(
+		|item| matches!(item, DigestItem::Consensus(AURA_ENGINE_ID, data) if data.first() == Some(&AURA_AUTHORITIES_CHANGE)),
+	)
+}
+
+/// Returns whether a header carries a runtime upgrade.
+pub fn has_runtime_upgrade(header: &Header) -> bool {
+	header.digest.logs.contains(&DigestItem::RuntimeEnvironmentUpdated)
+}
+
+/// Builds the storage key for the `Session::Validators` value. It is a `StorageValue`, so the key is
+/// the bare `twox_128` pallet/storage prefix with no per-key hash.
+pub fn session_validators_key() -> Vec<u8> {
+	storage_prefix(b"Session", b"Validators")
+}
+
+/// Decodes `Session::Validators`: a vector of account ids.
+pub fn decode_session_validators(bytes: &[u8]) -> Result<Vec<AccountId32>> {
+	Vec::<AccountId32>::decode_all(&mut &bytes[..]).map_err(|e| eyre!("session_validators: cannot decode: {e}"))
+}
+
+/// Decodes the slot duration in ms from the `BabeApi_configuration` result. `slot_duration` is its
+/// first field; the rest is ignored.
+pub fn decode_babe_slot_duration(bytes: &[u8]) -> Result<u64> {
+	u64::decode(&mut &bytes[..]).map_err(|e| eyre!("babe_configuration: cannot decode: {e}"))
+}
+
+/// Decodes the `AuraApi_slot_duration` result: the slot duration in ms.
+pub fn decode_aura_slot_duration(bytes: &[u8]) -> Result<u64> {
+	u64::decode_all(&mut &bytes[..]).map_err(|e| eyre!("aura_slot_duration: cannot decode: {e}"))
+}
+
+/// Decodes the `TargetBlockRate_target_block_rate` result: the target blocks per relay chain slot.
+pub fn decode_target_block_rate(bytes: &[u8]) -> Result<u32> {
+	u32::decode_all(&mut &bytes[..]).map_err(|e| eyre!("target_block_rate: cannot decode: {e}"))
 }
 
 /// Builds the storage key for the `Timestamp::Now` value. It is a `StorageValue`, so the key is the
@@ -577,11 +639,63 @@ mod tests {
 		assert_eq!(events[0].core_idx, 5);
 		assert_eq!(events[0].event_type, SubxtCandidateEventType::Backed);
 		assert_eq!(events[0].candidate_hash, blake2_256_hash(&receipt0));
+		assert_eq!(events[0].head_data, vec![1, 2, 3]);
 
 		assert_eq!(events[1].parachain_id, 2000);
 		assert_eq!(events[1].core_idx, 9);
 		assert_eq!(events[1].event_type, SubxtCandidateEventType::TimedOut);
 		assert_eq!(events[1].candidate_hash, blake2_256_hash(&receipt1));
+		assert_eq!(events[1].head_data, vec![1, 2, 3]);
+	}
+
+	#[test]
+	fn decodes_aura_slot_from_head_data() {
+		let mut header = Header {
+			parent_hash: H256::zero(),
+			number: 7,
+			state_root: H256::zero(),
+			extrinsics_root: H256::zero(),
+			digest: crate::types::Digest {
+				logs: vec![
+					DigestItem::PreRuntime(*b"aura", 123_456u64.encode()),
+					DigestItem::Seal(*b"aura", vec![0; 64]),
+				],
+			},
+		};
+		assert_eq!(decode_aura_head(&header.encode()), Some((header.clone(), 123_456)));
+		assert!(!has_aura_authorities_change(&header));
+		assert!(!has_runtime_upgrade(&header));
+		// Custom head data and headers without an Aura slot are skipped
+		assert_eq!(decode_aura_head(&[1, 2, 3]), None);
+		header.digest.logs.remove(0);
+		assert_eq!(decode_aura_head(&header.encode()), None);
+	}
+
+	#[test]
+	fn finds_aura_authorities_change_and_runtime_upgrade() {
+		let mut header = Header {
+			parent_hash: H256::zero(),
+			number: 7,
+			state_root: H256::zero(),
+			extrinsics_root: H256::zero(),
+			digest: crate::types::Digest { logs: vec![DigestItem::RuntimeEnvironmentUpdated] },
+		};
+		assert!(has_runtime_upgrade(&header));
+		// `OnDisabled(3)` is not a change of the set
+		header.digest.logs = vec![DigestItem::Consensus(*b"aura", (2u8, 3u32).encode())];
+		assert!(!has_aura_authorities_change(&header));
+		header.digest.logs = vec![DigestItem::Consensus(*b"aura", (1u8, vec![[1u8; 32]]).encode())];
+		assert!(has_aura_authorities_change(&header));
+		header.digest.logs = vec![DigestItem::Consensus(*b"BABE", (1u8, vec![[1u8; 32]]).encode())];
+		assert!(!has_aura_authorities_change(&header));
+	}
+
+	#[test]
+	fn decodes_babe_slot_duration() {
+		// slot_duration, epoch_length, c, then fields the decoder ignores
+		let bytes = (6000u64, 2400u64, (1u64, 4u64), Vec::<([u8; 32], u64)>::new()).encode();
+		assert_eq!(decode_babe_slot_duration(&bytes).unwrap(), 6000);
+		assert!(decode_babe_slot_duration(&[1, 2]).is_err());
 	}
 
 	#[test]
