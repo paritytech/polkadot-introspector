@@ -16,13 +16,15 @@
 
 use crate::{
 	RELAY_CHAIN_ID_STR,
-	aura_slots::ClosedSlot,
+	aura_slots::{ClosedSlot, MissedSlotKind},
 	types::{DisputesTracker, ParachainProgressUpdate},
 };
 use clap::Parser;
 use color_eyre::Result;
 use mockall::automock;
-use polkadot_introspector_essentials::{chain_events::SubxtDisputeResult, constants::STANDARD_BLOCK_TIME};
+use polkadot_introspector_essentials::{
+	chain_events::SubxtDisputeResult, constants::STANDARD_BLOCK_TIME, types::AccountId32,
+};
 use prometheus_endpoint::{
 	Registry,
 	prometheus::{Gauge, HistogramOpts, HistogramVec, IntCounterVec, IntGaugeVec, Opts},
@@ -126,6 +128,8 @@ pub trait PrometheusMetrics {
 	fn on_bitfields(&self, nbitfields: u32, is_low: bool, para_id: u32);
 	/// Update metrics on skipped slot
 	fn on_skipped_slot(&self, update: &ParachainProgressUpdate);
+	/// Set the Aura slot counters of collators to zero, keeping the counts they have
+	fn init_collator_counters(&self, collators: &[AccountId32], para_id: u32);
 	/// Update metrics on a closed Aura slot of a parachain
 	fn on_collator_slot(&self, slot: &ClosedSlot, para_id: u32);
 	/// Update metrics on disputes
@@ -235,6 +239,22 @@ impl PrometheusMetrics for Metrics {
 		}
 	}
 
+	fn init_collator_counters(&self, collators: &[AccountId32], para_id: u32) {
+		if let Some(metrics) = &self.0 {
+			let para_string = para_id.to_string();
+			for collator in collators {
+				let collator = collator.to_string();
+				metrics.collators_owned_slots.with_label_values(&[&para_string, &collator]);
+				metrics.collators_missing_blocks.with_label_values(&[&para_string, &collator]);
+				for kind in MissedSlotKind::ALL {
+					metrics
+						.collators_missing_slots
+						.with_label_values(&[&para_string, &collator, kind.metric_label()]);
+				}
+			}
+		}
+	}
+
 	fn on_collator_slot(&self, slot: &ClosedSlot, para_id: u32) {
 		if let Some(metrics) = &self.0 {
 			let para_string = para_id.to_string();
@@ -246,7 +266,7 @@ impl PrometheusMetrics for Metrics {
 			if let Some(kind) = slot.kind {
 				metrics
 					.collators_missing_slots
-					.with_label_values(&[&para_string, &collator, &kind.to_string()])
+					.with_label_values(&[&para_string, &collator, kind.metric_label()])
 					.inc();
 				metrics
 					.collators_missing_blocks

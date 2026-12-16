@@ -28,7 +28,7 @@
 //! Soon: CI integration also supported via Prometheus metrics exporting.
 
 use crate::{
-	aura_slots::{CollatorSlots, SlotMessage},
+	aura_slots::{CollatorSlots, FindingsOutput, RunMode, SlotMessage},
 	prometheus::PrometheusMetrics,
 };
 use clap::{CommandFactory, Parser, error::ErrorKind};
@@ -108,8 +108,8 @@ pub(crate) struct ParachainTracerOptions {
 	#[clap(long = "client", default_value_t, value_enum)]
 	pub api_client_mode: ApiClientMode,
 	/// Parachain node as `<PARA_ID>=<URL>`, used to report the Aura slots of the parachain with no
-	/// blocks or too few blocks and their collators. Can be repeated. Always uses the RPC client.
-	/// Historical mode needs an archive node.
+	/// blocks or too few blocks and their collators. Can be repeated, once per traced parachain.
+	/// Always uses the RPC client. Historical mode needs an archive node.
 	#[clap(long = "collator-ws", value_parser = parse_collator_ws)]
 	collator_ws: Vec<(u32, String)>,
 	/// Run in historical mode to trace parachains between specific blocks instead of following live chain progress
@@ -133,7 +133,24 @@ pub(crate) struct ParachainTracerOptions {
 fn parse_collator_ws(value: &str) -> Result<(u32, String), String> {
 	let (para_id, url) = value.split_once('=').ok_or("expected `<PARA_ID>=<URL>`")?;
 	let para_id = para_id.parse().map_err(|e| format!("invalid parachain id `{para_id}`: {e}"))?;
+	let host = url.strip_prefix("ws://").or_else(|| url.strip_prefix("wss://"));
+	if host.is_none_or(str::is_empty) {
+		return Err(format!("invalid URL `{url}`: expected `ws://<HOST>` or `wss://<HOST>`"))
+	}
 	Ok((para_id, url.to_string()))
+}
+
+/// Checks that every `--collator-ws` is for a traced parachain and that no parachain has two.
+fn check_collator_ws(collator_ws: &[(u32, String)], para_ids: &[u32], all: bool) -> Result<(), String> {
+	if let Some(para_id) = collator_ws.iter().map(|(para_id, _)| para_id).duplicates().next() {
+		return Err(format!("`--collator-ws` is given more than once for parachain {para_id}"))
+	}
+	if let Some((para_id, _)) = collator_ws.iter().find(|(para_id, _)| !all && !para_ids.contains(para_id)) {
+		return Err(format!(
+			"`--collator-ws` is given for parachain {para_id}, which is not traced: add `--para-id {para_id}`"
+		))
+	}
+	Ok(())
 }
 
 #[derive(Clone)]
@@ -150,6 +167,7 @@ impl ParachainTracer {
 		// This starts the both the storage and subxt APIs.
 		let node = opts.node.clone();
 		opts.mode = opts.mode.or(Some(ParachainTracerMode::Cli));
+		check_collator_ws(&opts.collator_ws, &opts.para_id, opts.all).map_err(|e| eyre!(e))?;
 
 		Ok(ParachainTracer { opts, node, metrics, relay_slot_ms: None })
 	}
@@ -363,17 +381,16 @@ impl ParachainTracer {
 				.opts
 				.collator_ws
 				.iter()
-				.rfind(|(id, _)| *id == para_id)
+				.find(|(id, _)| *id == para_id)
 				.zip(self.relay_slot_ms)
 				.map(|((_, url), relay_slot_ms)| {
 					CollatorSlots::spawn(
 						para_id,
 						url.clone(),
 						relay_slot_ms,
-						self.opts.is_historical,
-						is_cli,
+						if self.opts.is_historical { RunMode::Historical } else { RunMode::Live },
+						if is_cli { FindingsOutput::Cli } else { FindingsOutput::Log },
 						metrics.clone(),
-						shutdown_tx.subscribe(),
 					)
 				});
 			loop {

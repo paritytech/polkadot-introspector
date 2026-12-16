@@ -375,7 +375,7 @@ pub fn decode_session_validators(bytes: &[u8]) -> Result<Vec<AccountId32>> {
 }
 
 /// Decodes the slot duration in ms from the `BabeApi_configuration` result. `slot_duration` is its
-/// first field; the rest is ignored.
+/// first field, and the rest is ignored.
 pub fn decode_babe_slot_duration(bytes: &[u8]) -> Result<u64> {
 	u64::decode(&mut &bytes[..]).map_err(|e| eyre!("babe_configuration: cannot decode: {e}"))
 }

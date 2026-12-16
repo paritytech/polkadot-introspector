@@ -103,7 +103,8 @@ pub struct Header {
 	pub digest: Digest,
 }
 
-/// A block digest. Items are part of the hashed encoding; only the Aura items are read.
+/// A block digest. Every item is part of the hashed encoding. The Aura items and
+/// `RuntimeEnvironmentUpdated` are the ones that are read.
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct Digest {
 	pub logs: Vec<DigestItem>,
