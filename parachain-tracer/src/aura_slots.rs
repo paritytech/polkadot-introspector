@@ -178,9 +178,9 @@ pub(crate) enum NodeError {
 
 impl From<ClientError> for NodeError {
 	fn from(value: ClientError) -> Self {
-		let message = e.to_string();
+		let message = value.to_string();
 
-		match e {
+		match value {
 			ClientError::Other(_) => NodeError::Invalid(message),
 			ClientError::Rpc(_) => classify_rpc_message(message),
 		}
