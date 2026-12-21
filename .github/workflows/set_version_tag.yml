@@ -5,6 +5,10 @@ on:
     branches:
       - master
 
+permissions:
+  contents: write
+  actions: write
+
 jobs:
   set-version-tag:
     runs-on: ubuntu-latest
@@ -13,9 +17,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ssh-key: "${{ secrets.COMMIT_KEY }}"
 
       - name: Push new version if exists
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           LATEST_TAG=$(git describe --tags --abbrev=0)
           echo "Latest tag is ${LATEST_TAG}"
@@ -26,7 +31,9 @@ jobs:
           if [ "$LATEST_TAG" = "$CURRENT_TAG" ]; then
             echo "The version hasn't changed"
           else
-            git tag $CURRENT_TAG
-            git push origin $CURRENT_TAG
+            git tag "$CURRENT_TAG"
+            git push origin "$CURRENT_TAG"
+            # A tag pushed with GITHUB_TOKEN does not start workflows that listen for tag pushes
+            gh workflow run publish-docker-image.yml --ref "$CURRENT_TAG"
             echo "The version has updated"
           fi
